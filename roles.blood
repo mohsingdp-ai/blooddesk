@@ -127,7 +127,8 @@ pub fn Role.allows(r: Role, permission: str) -> bool { r.allowed.contains(permis
 pub fn needed(tool: str, action: str) -> Vec<str> {
     match tool {
         "computer" => match action {
-            "screenshot" | "cursor_position" | "wait" | "wait_for_change" | "zoom" => ["screen"],
+            "screenshot" | "cursor_position" | "wait" | "wait_for_change" | "wait_for" | "read" | "zoom" => ["screen"],
+            "fill" => ["mouse", "keyboard"],
             "type" | "key" => ["keyboard"],
             "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" | "mouse_move"
                 | "left_click_drag" | "left_mouse_down" | "left_mouse_up" | "scroll" => ["mouse"],

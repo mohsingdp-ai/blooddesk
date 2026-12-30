@@ -66,7 +66,7 @@ fn host_option(name: str, fallback: str) -> str needs { blooddesk.sys.Sys, std.s
 
 fn hex(cfg: blooddesk.config.Settings, key: str) -> str { cfg.text(key).replace("#", "") }
 
-fn configuration(cfg: blooddesk.config.Settings) -> str needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+fn configuration(cfg: blooddesk.config.Settings) -> str needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
     let p = paths()
     let layout = if cfg.text("kb_layout").is_empty() { host_option("input:kb_layout", "us")? } else { cfg.text("kb_layout") }
     let variant = if cfg.text("kb_layout").is_empty() && cfg.text("kb_variant").is_empty() { host_option("input:kb_variant", "")? } else { cfg.text("kb_variant") }
@@ -80,7 +80,8 @@ fn configuration(cfg: blooddesk.config.Settings) -> str needs { blooddesk.sys.Sy
     out.push("  decoration = { rounding = ${cfg.int("rounding")}, shadow = { enabled = false }, blur = { enabled = false } },\n")
     out.push("  animations = { enabled = false },\n")
     out.push("  input = { kb_layout = ${blooddesk.hypr.lua(layout)}, kb_variant = ${blooddesk.hypr.lua(variant)}, follow_mouse = 2 },\n")
-    out.push("  cursor = { no_hardware_cursors = 1, inactive_timeout = 0 },\n")
+    // Without the last one Hyprland writes our cursor theme into the user's own desktop settings.
+    out.push("  cursor = { no_hardware_cursors = 1, inactive_timeout = 0, sync_gsettings_theme = false },\n")
     out.push("  misc = { disable_hyprland_logo = true, disable_splash_rendering = true, background_color = \"rgb(${hex(cfg, "background")})\", focus_on_activate = true, disable_watchdog_warning = true },\n")
     out.push("  ecosystem = { no_update_news = true, no_donation_nag = true },\n})\n")
     if cfg.flag("float_windows") { out.push("hl.window_rule({ match = { class = \".*\" }, float = true, center = true })\n") }
@@ -93,7 +94,12 @@ fn configuration(cfg: blooddesk.config.Settings) -> str needs { blooddesk.sys.Sy
     }
     if isolated(cfg) {
         // Services the private bus starts later must open here. Never --systemd: that is shared.
-        out.push("hl.on(\"hyprland.start\", function()\n  hl.exec_cmd(\"dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE\")\nend)\n")
+        out.push("hl.on(\"hyprland.start\", function()\n  hl.exec_cmd(\"dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE\")\n")
+        // Applications register their controls here. Nothing starts it on a bus of our own.
+        for f in ["/usr/lib/at-spi2-registryd", "/usr/libexec/at-spi2-registryd"] {
+            if std.sys.Fs.exists(f) ?? false { out.push("  hl.exec_cmd(\"$f\")\n") }
+        }
+        out.push("end)\n")
     }
     out
 }
@@ -157,7 +163,8 @@ pub fn start(cfg: blooddesk.config.Settings) -> State needs { blooddesk.sys.Sys,
 }
 
 /// Turns off the fades of GTK applications, which only delay the picture of a result. On X11 they
-/// read settings.ini, on Wayland the user's own settings, over which one locked value is laid.
+/// read settings.ini, on Wayland the user's own settings, over which two locked values are laid. The
+/// other one makes applications describe their controls, for reading the screen as text.
 fn calm_gtk(dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let base = "$dir/config"
     try {
@@ -172,8 +179,8 @@ fn calm_gtk(dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
     let keys = "$dir/dconf"
     try {
         std.sys.Fs.make_dir_all("$keys/keys/locks")?
-        std.sys.write_text("$keys/keys/calm", "[org/gnome/desktop/interface]\nenable-animations=false\n")?
-        std.sys.write_text("$keys/keys/locks/calm", "/org/gnome/desktop/interface/enable-animations\n")?
+        std.sys.write_text("$keys/keys/calm", "[org/gnome/desktop/interface]\nenable-animations=false\ntoolkit-accessibility=true\n")?
+        std.sys.write_text("$keys/keys/locks/calm", "/org/gnome/desktop/interface/enable-animations\n/org/gnome/desktop/interface/toolkit-accessibility\n")?
         std.sys.write_text("$keys/profile", "user-db:user\nfile-db:$keys/calm.db\n")?
         if blooddesk.shell.run(["dconf", "compile", "$keys/calm.db", "$keys/keys"], 5).ok {
             out.push("export DCONF_PROFILE=${blooddesk.shell.quote("$keys/profile")}; ")
@@ -197,6 +204,8 @@ fn launch(cfg: blooddesk.config.Settings, p: Paths) -> State needs { blooddesk.s
     } catch { std.sys.IoError { path, .. } => fail blooddesk.sys.die("cannot write $path"), blooddesk.sys.Fail { msg } => fail blooddesk.sys.die(msg) }
     let theme = blooddesk.cursor.ensure(cfg)
     let environment = calm_gtk(p.dir)
+    // Chromium and Qt describe their controls only when asked to.
+    environment.push("export ACCESSIBILITY_ENABLED=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1; ")
     if !theme.is_empty() {
         environment.push("export XCURSOR_PATH=${blooddesk.shell.quote("$theme:${std.sys.Env.var("XCURSOR_PATH") ?? ""}:/usr/share/icons")} XCURSOR_THEME=${blooddesk.cursor.THEME} XCURSOR_SIZE=${cfg.int("cursor_size")}; ")
     }

@@ -6,7 +6,7 @@ blooddesk gives you your own desktop: a separate Hyprland session with its own c
 
 Workflow: take a screenshot first, then act with the `computer` tool (coordinates are pixels in the latest screenshot). Each action waits until the application has reacted and returns a picture. The text says whether the screen changed; if it says nothing changed or it is still changing, look again before relying on it.
 
-Be quick: when you already know the next few steps, send them together with the `batch` tool. It waits for the application between steps and returns one picture at the end. Set screenshot to false when you do not need to see the result.
+Be quick: every call costs far more time than the action itself. In ordinary windows, `computer` with action `read` lists the controls as text. Then send all steps you already know as one `batch`, with `target` names instead of coordinates, `fill` for text fields, and `wait_for` with a text that shows the job is done. Use reply `text` to get only the controls that changed, or `changes` for a picture of only the part that changed. Take a full screenshot when looks matter or when read lists nothing useful, as in terminals, games and drawings.
 
 Use `open` to start a browser or app on the desktop and `windows` to list, focus, move, resize or maximize windows. The desktop starts on first use. The arrow with your name in screenshots is your own cursor.
 
@@ -19,7 +19,7 @@ When the task no longer needs the desktop, call `desktop` with action `stop`. Br
 
 const POINT: str = r#""type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2"#
 
-const COMPUTER_ACTIONS: [str; 17] = ["screenshot", "left_click", "right_click", "middle_click", "double_click", "triple_click", "mouse_move", "left_click_drag", "left_mouse_down", "left_mouse_up", "scroll", "type", "key", "cursor_position", "wait", "wait_for_change", "zoom"]
+const COMPUTER_ACTIONS: [str; 20] = ["screenshot", "read", "fill", "wait_for", "left_click", "right_click", "middle_click", "double_click", "triple_click", "mouse_move", "left_click_drag", "left_mouse_down", "left_mouse_up", "scroll", "type", "key", "cursor_position", "wait", "wait_for_change", "zoom"]
 const WINDOW_ACTIONS: [str; 8] = ["list", "focus", "move", "resize", "maximize", "center", "fullscreen", "close"]
 const DESKTOP_ACTIONS: [str; 9] = ["status", "start", "stop", "restart", "show", "hide", "handover", "reclaim", "preview"]
 
@@ -44,7 +44,7 @@ fn enum_of(role: blooddesk.roles.Role, tool: str, actions: [str]) -> str {
 
 /// The properties of one `computer` action, shared with the steps of `batch`.
 fn action_properties(actions: str) -> str {
-    "\"action\":{\"type\":\"string\",\"enum\":[$actions]},\"coordinate\":{$POINT,\"description\":\"Target [x, y] for clicks, moves, scrolls and drag end.\"},\"start_coordinate\":{$POINT,\"description\":\"Drag start [x, y] for left_click_drag.\"},\"text\":{\"type\":\"string\",\"description\":\"Text for type, key combo(s) for key.\"},\"scroll_direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]},\"scroll_amount\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30},\"duration\":{\"type\":\"number\",\"minimum\":0,\"maximum\":30,\"description\":\"Seconds for wait; the longest wait for wait_for_change.\"}"
+    "\"action\":{\"type\":\"string\",\"enum\":[$actions]},\"target\":{\"type\":\"string\",\"description\":\"The control to act on, instead of coordinate: its name such as 'Save', or its number from read such as '#12'. Waits up to 2 seconds for it to appear.\"},\"coordinate\":{$POINT,\"description\":\"Target [x, y] for clicks, moves, scrolls and drag end.\"},\"start_coordinate\":{$POINT,\"description\":\"Drag start [x, y] for left_click_drag.\"},\"text\":{\"type\":\"string\",\"description\":\"Text for type and fill, key combo(s) for key, text to wait for in wait_for.\"},\"scroll_direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]},\"scroll_amount\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30},\"duration\":{\"type\":\"number\",\"minimum\":0,\"maximum\":30,\"description\":\"Seconds for wait; the longest wait for wait_for (default 10) and wait_for_change.\"}"
 }
 
 /// The tool list as JSON, trimmed to what the role allows.
@@ -53,8 +53,8 @@ pub fn tools(role: blooddesk.roles.Role) -> str {
     let acts = enum_of(role, "computer", COMPUTER_ACTIONS)
     if !acts.is_empty() {
         let props = action_properties(acts)
-        list.push("{\"name\":\"computer\",\"description\":\"Use the mouse and keyboard on your own desktop and take screenshots. Coordinates are [x, y] pixels from the top-left of the screenshot. Every action except cursor_position waits for the application to react and returns a fresh screenshot unless screenshot is false. key takes xdotool-style combos such as 'ctrl+l', 'Return', 'ctrl+shift+t'; several combos can be space-separated. wait_for_change returns as soon as the screen changes, e.g. when a page has loaded.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$props,\"region\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":4,\"maxItems\":4,\"description\":\"[x1, y1, x2, y2] to magnify for zoom.\"},\"screenshot\":{\"type\":\"boolean\",\"description\":\"Return a picture afterwards. Default true; false is much faster.\"}},\"required\":[\"action\"]}}")
-        list.push("{\"name\":\"batch\",\"description\":\"Do several computer actions in one call, e.g. click a field, type, press Tab, type, press Return. Waits for the application between steps and returns one screenshot at the end. Stops at the first step that fails and says which one. Use it whenever you know the next steps without looking in between.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":50,\"items\":{\"type\":\"object\",\"properties\":{$props},\"required\":[\"action\"]}},\"screenshot\":{\"type\":\"boolean\",\"description\":\"Return a picture after the last step. Default true.\"}},\"required\":[\"steps\"]}}")
+        list.push("{\"name\":\"computer\",\"description\":\"Use the mouse and keyboard on your own desktop and take screenshots. Coordinates are [x, y] pixels from the top-left of the screenshot. Every action except cursor_position waits for the application to react and returns a fresh screenshot unless screenshot is false. key takes xdotool-style combos such as 'ctrl+l', 'Return', 'ctrl+shift+t'; several combos can be space-separated. wait_for_change returns as soon as the screen changes, e.g. when a page has loaded. read lists the controls of the focused window as text, with number, role, name, content and position; it costs far less than a picture. fill replaces the text of the field given by target. wait_for returns once the given text shows in a control or window title.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$props,\"region\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":4,\"maxItems\":4,\"description\":\"[x1, y1, x2, y2] to magnify for zoom.\"},\"reply\":{\"type\":\"string\",\"enum\":[\"picture\",\"changes\",\"text\",\"none\"],\"description\":\"What to return at the end: a picture of the screen (default), only the part that changed since your last picture, the controls that changed as text, or nothing.\"},\"screenshot\":{\"type\":\"boolean\",\"description\":\"false is the same as reply none.\"}},\"required\":[\"action\"]}}")
+        list.push("{\"name\":\"batch\",\"description\":\"Do several computer actions in one call, e.g. click a field, type, press Tab, type, press Return. Waits for the application between steps and returns one screenshot at the end. Stops at the first step that fails and says which one. Use it whenever you know the next steps without looking in between.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":50,\"items\":{\"type\":\"object\",\"properties\":{$props},\"required\":[\"action\"]}},\"reply\":{\"type\":\"string\",\"enum\":[\"picture\",\"changes\",\"text\",\"none\"],\"description\":\"What to return at the end: a picture of the screen (default), only the part that changed since your last picture, the controls that changed as text, or nothing.\"},\"screenshot\":{\"type\":\"boolean\",\"description\":\"false is the same as reply none.\"}},\"required\":[\"steps\"]}}")
     }
     let ways: Vec<str> = []
     if role.allows_action("open", "url") { ways.push("\"url\":{\"type\":\"string\",\"description\":\"URL to open in the desktop's browser.\"}") }
@@ -83,6 +83,7 @@ fn Server.role(s: Server) -> blooddesk.roles.Role fails { blooddesk.sys.Fail } {
 fn Server.forget(mut s: Server) needs { blooddesk.sys.Sys } {
     if s.computer.is_empty() { return }
     s.computer[0].s.close()
+    s.computer[0].access.close()
     s.computer.clear()
 }
 
@@ -111,7 +112,7 @@ fn in_control() needs { std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
     }
 }
 
-fn Server.actions(mut s: Server, move steps: Vec<blooddesk.mcp.Args>, picture: bool) -> blooddesk.mcp.Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
+fn Server.actions(mut s: Server, move steps: Vec<blooddesk.mcp.Args>, show: blooddesk.mcp.Show) -> blooddesk.mcp.Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
     let role = s.role()?
     let inputs = false
     for a in steps {
@@ -122,7 +123,7 @@ fn Server.actions(mut s: Server, move steps: Vec<blooddesk.mcp.Args>, picture: b
     if inputs { in_control()? }
     s.attach()?
     s.computer[0].cfg = s.cfg.clone()
-    blooddesk.mcp.run(mut s.computer[0], steps, picture)?
+    blooddesk.mcp.run(mut s.computer[0], steps, show)?
 }
 
 fn Server.open(mut s: Server, args: std.json.Cursor) -> blooddesk.mcp.Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
@@ -266,16 +267,17 @@ fn Server.call(mut s: Server, name: str, args: std.json.Cursor) -> blooddesk.mcp
     match name {
         "computer" => {
             let a = blooddesk.mcp.Args.read(args)?
-            let picture = a.picture && a.action != "cursor_position"
-            s.actions([move a], picture)?
+            let show = blooddesk.mcp.show_of(args, if a.action == "read" { .Nothing } else { .Picture })?
+            if a.action == "cursor_position" { show = .Nothing }
+            s.actions([move a], show)?
         }
         "batch" => {
             let steps: Vec<blooddesk.mcp.Args> = []
-            let picture = args.bool_or("screenshot", true) catch { _ => true }
+            let show = blooddesk.mcp.show_of(args, .Picture)?
             let list = args.field("steps") catch { _ => fail blooddesk.sys.die("batch needs steps") }
             while (list.next_elem() catch { _ => fail blooddesk.sys.die("steps must be a list") }) is .Some(x) { steps.push(blooddesk.mcp.Args.read(x)?) }
             if steps.is_empty() { fail blooddesk.sys.die("batch needs at least one step") }
-            s.actions(move steps, picture)?
+            s.actions(move steps, show)?
         }
         "open" => s.open(args)?,
         "windows" => s.windows(args)?,

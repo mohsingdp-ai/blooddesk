@@ -168,6 +168,19 @@ test "a blinking caret is not a change, a typed full stop beside it is" {
     assert !compare(dotted([]), dotted(caret)).trivial()
 }
 
+/// The box [x0, x1) x [y0, y1) on its own.
+pub fn cut(f: Frame, x0: u64, y0: u64, x1: u64, y1: u64) -> Frame {
+    let out = Frame { width: x1 - x0, height: y1 - y0, px: [] }
+    let src: [u8] = f.px
+    for y in y0..y1 { out.px.push_bytes(src[(y * f.width + x0) * 4..(y * f.width + x1) * 4]) }
+    out
+}
+
+test "cut keeps the pixels of the box" {
+    let c = cut(dotted([(10, 10, 250), (11, 11, 90)]), 10, 10, 12, 12)
+    assert c.width == 2 && c.height == 2 && c.px[1] == 250 && c.px[13] == 90
+}
+
 /// The box [x0, x1) x [y0, y1) enlarged up to four times to fill the frame's size, interpolating
 /// between pixels.
 pub fn magnify(f: Frame, x0: u64, y0: u64, x1: u64, y1: u64) -> Frame {

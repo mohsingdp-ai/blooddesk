@@ -1,0 +1,372 @@
+/// What is on the desktop as text: the controls of an application by role, name and position, as it
+/// tells screen readers about them (AT-SPI).
+namespace blooddesk.access
+
+pub struct Node {
+    /// Stays the same for the same control, however often the screen is read.
+    id: u64
+    bus: str
+    path: str
+    role: str
+    name: str
+    /// The text inside a field.
+    value: str
+    /// Its middle on the desktop, and its size.
+    x: i64
+    y: i64
+    width: i64
+    height: i64
+    states: u64
+    parent: u64
+}
+
+pub struct Access {
+    /// The connection to the accessibility bus: empty, or exactly one.
+    link: Vec<blooddesk.bus.Bus>
+    ids: Map<str, u64>
+    /// Everything that showed at the last reading.
+    nodes: Vec<Node>
+    /// Whether the last reading left something out.
+    cut: bool
+}
+
+const CHECKED: u64 = 4
+const EDITABLE: u64 = 7
+const ENABLED: u64 = 8
+const EXPANDED: u64 = 10
+const FOCUSED: u64 = 12
+const PRESSED: u64 = 20
+const SELECTED: u64 = 23
+const SENSITIVE: u64 = 24
+const SHOWING: u64 = 25
+
+const ROOT: str = "/org/a11y/atspi/accessible/root"
+const ACCESSIBLE: str = "org.a11y.atspi.Accessible"
+const MOST: u64 = 1200
+
+pub fn Access.new() -> Access { Access { link: [], ids: Map.new(), nodes: [], cut: false } }
+
+pub fn Access.close(mut a: Access) needs { blooddesk.sys.Sys } {
+    if !a.link.is_empty() { a.link[0].close() }
+    a.link.clear()
+}
+
+fn Node.has(n: Node, state: u64) -> bool { n.states >> state & 1 == 1 }
+
+fn empty() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+/// The address of the desktop's own session bus, from its compositor.
+fn session_address(pid: i64) -> str needs { std.sys.Fs } {
+    let all = std.sys.Fs.read_text("/proc/$pid/environ") catch { _ => return "" }
+    for v in all.split("\0") { if v.starts_with("DBUS_SESSION_BUS_ADDRESS=") { return v[25..v.len()].clone() } }
+    ""
+}
+
+fn Access.connect(mut a: Access) needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    if !a.link.is_empty() { return }
+    let .Some(st) = blooddesk.desk.state() else { fail blooddesk.sys.die("the agent desktop is not running") }
+    let own = session_address(st.pid)
+    // The user's own session bus would show their windows.
+    if own.is_empty() || own == (std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "") {
+        fail blooddesk.sys.die("reading the screen as text needs the desktop's own D-Bus (setting isolate_dbus)")
+    }
+    let session = blooddesk.bus.Bus.open(own)?
+    let q = session.call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "", empty())
+    let got = session.collect(q, q, 3000)?
+    session.close()
+    let r = got[0].reader()
+    let address = r.text()
+    if address.is_empty() { fail blooddesk.sys.die("the desktop has no accessibility service; use a screenshot") }
+    a.link.push(blooddesk.bus.Bus.open(address)?)
+}
+
+/// (connection, path) pairs of an answer that lists objects.
+fn objects(answer: blooddesk.bus.Answer) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let r = answer.reader()
+    let end = r.array(8)
+    while r.at < end {
+        r.item()
+        let bus = r.text()
+        let path = r.text()
+        if !path.is_empty() && !path.ends_with("/null") { out.push((move bus, move path)) }
+    }
+    out
+}
+
+struct Seen { role: str, name: str, states: u64, x: i64, y: i64, w: i64, h: i64, children: Vec<(str, str)> }
+
+/// Asks for the basics of many objects at once.
+fn look(mut b: blooddesk.bus.Bus, list: Vec<(str, str)>) -> Vec<Seen> needs { blooddesk.sys.Sys, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    if list.is_empty() { return [] }
+    let first: u32 = 0
+    let last: u32 = 0
+    for o in list {
+        let q = b.call(o.0, o.1, ACCESSIBLE, "GetRoleName", "", empty())
+        if first == 0 { first = q }
+        let _ = b.property(o.0, o.1, ACCESSIBLE, "Name")
+        let _ = b.call(o.0, o.1, ACCESSIBLE, "GetState", "", empty())
+        let inside = std.bytes.Bytes.new()
+        inside.push_u32_le(1)
+        let _ = b.call(o.0, o.1, "org.a11y.atspi.Component", "GetExtents", "u", inside)
+        last = b.call(o.0, o.1, ACCESSIBLE, "GetChildren", "", empty())
+    }
+    let got = b.collect(first, last, 1500)?
+    let out: Vec<Seen> = []
+    for i in 0..list.len() {
+        let role = got[i * 5].reader()
+        let name = got[i * 5 + 1].reader()
+        name.variant()
+        let state = got[i * 5 + 2].reader()
+        let _ = state.u32()
+        let low = state.u32().to_u64()
+        let place = got[i * 5 + 3].reader()
+        place.item()
+        out.push(Seen {
+            role: role.text(), name: name.text(), states: low | (state.u32().to_u64() << 32),
+            x: place.i32().to_i64(), y: place.i32().to_i64(), w: place.i32().to_i64(), h: place.i32().to_i64(),
+            children: objects(got[i * 5 + 4]),
+        })
+    }
+    out
+}
+
+fn writable(role: str) -> bool {
+    match role { "entry" | "text" | "text box" | "password text" | "editbar" | "spin button" | "terminal" | "combo box" | "search box" => true, _ => false }
+}
+
+/// Reads the window `w`. Its controls end up in `nodes`, in reading order.
+pub fn Access.read(mut a: Access, w: blooddesk.hypr.Window) needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    a.connect()?
+    a.walk(w) catch { e => {
+        // Connect again next time.
+        a.close()
+        fail e
+    } }
+}
+
+fn Access.walk(mut a: Access, w: blooddesk.hypr.Window) needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    a.nodes = []
+    a.cut = false
+    let q = a.link[0].call("org.a11y.atspi.Registry", ROOT, ACCESSIBLE, "GetChildren", "", empty())
+    let listed = a.link[0].collect(q, q, 2000)?
+    let apps = objects(listed[0])
+    if apps.is_empty() { return }
+    let from: u32 = 0
+    let to: u32 = 0
+    for p in apps {
+        let body = empty()
+        blooddesk.bus.push_text(mut body, p.0)
+        to = a.link[0].call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", body)
+        if from == 0 { from = to }
+    }
+    let pids = a.link[0].collect(from, to, 1000)?
+    let family = blooddesk.proc.children(w.pid, 24)
+    let mine: Vec<(str, str)> = []
+    for i in 0..apps.len() {
+        let r = pids[i].reader()
+        let pid = r.u32().to_i64()
+        if pid == w.pid || family.contains(pid) { mine.push(apps[i].clone()) }
+    }
+    let tops: Vec<(str, str)> = []
+    for s in look(mut a.link[0], mine)? { for c in s.children { tops.push(c.clone()) } }
+    if tops.is_empty() { return }
+    let seen = look(mut a.link[0], tops)?
+    // One application may have several windows; take the one with this title, and its open menus.
+    let titled = false
+    for s in seen { if s.name == w.title && s.states >> SHOWING & 1 == 1 { titled = true } }
+    let todo: Vec<(str, str)> = []
+    let above: Vec<u64> = []
+    let frame = (0i64, 0i64)
+    for i in 0..seen.len() {
+        if seen[i].states >> SHOWING & 1 == 0 { continue }
+        let menu = seen[i].role == "window" || seen[i].role.contains("menu")
+        if titled && seen[i].name != w.title && !menu { continue }
+        // A window that draws its own shadow counts it in; the desktop does not.
+        if !menu { frame = (std.num.max(0, (seen[i].w - w.width) / 2), 0) }
+        todo.push(tops[i].clone())
+        above.push(std.u64.MAX)
+    }
+    while !todo.is_empty() {
+        let next: Vec<(str, str)> = []
+        let next_above: Vec<u64> = []
+        let found = look(mut a.link[0], todo)?
+        for i in 0..found.len() {
+            let s = found[i]
+            if s.states >> SHOWING & 1 == 0 { continue }
+            let at = a.nodes.len()
+            let key = "${todo[i].0}${todo[i].1}"
+            let id = match a.ids.lookup(key) { .Some(n) => n, .None => {
+                let n = a.ids.len() + 1
+                a.ids.insert(move key, n)
+                n
+            } }
+            a.nodes.push(Node {
+                id, bus: todo[i].0.clone(), path: todo[i].1.clone(), role: s.role.clone(), name: s.name.trim().clone(), value: "",
+                x: w.x + s.x - frame.0 + s.w / 2, y: w.y + s.y - frame.1 + s.h / 2, width: s.w, height: s.h, states: s.states, parent: above[i],
+            })
+            for c in s.children {
+                if a.nodes.len() + next.len() >= MOST {
+                    a.cut = true
+                    break
+                }
+                next.push(c.clone())
+                next_above.push(at)
+            }
+        }
+        todo = move next
+        above = move next_above
+    }
+    a.fields()?
+}
+
+/// Fetches what stands in text fields, and the hint of those without a name.
+fn Access.fields(mut a: Access) needs { blooddesk.sys.Sys, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    let which: Vec<u64> = []
+    let first: u32 = 0
+    let last: u32 = 0
+    for i in 0..a.nodes.len() {
+        if !writable(a.nodes[i].role) && !a.nodes[i].has(EDITABLE) { continue }
+        let range = empty()
+        range.push_u32_le(0)
+        range.push_u32_le(std.u32.MAX)
+        let q = a.link[0].call(a.nodes[i].bus, a.nodes[i].path, "org.a11y.atspi.Text", "GetText", "ii", range)
+        if first == 0 { first = q }
+        last = a.link[0].call(a.nodes[i].bus, a.nodes[i].path, ACCESSIBLE, "GetAttributes", "", empty())
+        which.push(i)
+    }
+    if which.is_empty() { return }
+    let got = a.link[0].collect(first, last, 1000)?
+    for k in 0..which.len() {
+        let i = which[k]
+        if got[k * 2].error.is_empty() {
+            let r = got[k * 2].reader()
+            // Embedded objects show as this placeholder character.
+            a.nodes[i].value = r.text().replace("\u{fffc}", "")
+        }
+        if a.nodes[i].name.is_empty() {
+            let r = got[k * 2 + 1].reader()
+            let end = r.array(8)
+            while r.at < end {
+                r.item()
+                let key = r.text()
+                let value = r.text()
+                if key == "placeholder-text" { a.nodes[i].name = move value }
+            }
+        }
+    }
+}
+
+/// Whether a person could use this control.
+fn Node.usable(n: Node) -> bool {
+    writable(n.role) || (match n.role {
+        "push button" | "button" | "toggle button" | "check box" | "checkbox" | "radio button" | "radio" | "switch" | "link" | "menu" | "menu item"
+            | "check menu item" | "radio menu item" | "page tab" | "tab" | "slider" | "list item" | "table cell" | "tree item" | "icon" => true,
+        _ => false,
+    })
+}
+
+/// Whether a line about this control tells the agent something.
+fn Access.telling(a: Access, i: u64) -> bool {
+    let n = a.nodes[i]
+    if n.width <= 0 || n.height <= 0 { return false }
+    if n.usable() { return !n.name.is_empty() || !n.value.is_empty() || writable(n.role) || !a.named_inside(i) }
+    if n.name.is_empty() { return !n.value.is_empty() }
+    // The label of a button says what the button already said.
+    let p = n.parent
+    !(p < a.nodes.len() && a.nodes[p].name == n.name)
+}
+
+fn Access.named_inside(a: Access, i: u64) -> bool {
+    for k in i + 1..a.nodes.len() { if a.nodes[k].parent == i && !a.nodes[k].name.is_empty() { return true } }
+    false
+}
+
+fn short(s: str, n: u64) -> str {
+    let one = s.replace("\n", " ⏎ ")
+    if one.len() <= n { return one }
+    "${one[0..one.floor_char_boundary(n)]}…"
+}
+
+/// One control as a line: number, role, name, text, position, state.
+fn Node.line(n: Node) -> str {
+    let out = "#${n.id} ${n.role}"
+    if !n.name.is_empty() { out.push(" ${std.json.encode(short(n.name, 200))}") }
+    if !n.value.is_empty() && n.value != n.name { out.push(" = ${std.json.encode(short(n.value, 400))}") }
+    out.push(" (${n.x},${n.y})")
+    if n.has(CHECKED) { out.push(" checked") }
+    if n.has(PRESSED) { out.push(" pressed") }
+    if n.has(SELECTED) { out.push(" selected") }
+    if n.has(EXPANDED) { out.push(" expanded") }
+    if n.has(FOCUSED) { out.push(" focused") }
+    if n.usable() && !n.has(SENSITIVE) && !n.has(ENABLED) { out.push(" disabled") }
+    out
+}
+
+pub fn Access.lines(a: Access) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..a.nodes.len() { if a.telling(i) { out.push(a.nodes[i].line()) } }
+    out
+}
+
+/// Whether some control's name or text contains `text`, whatever the case.
+pub fn Access.shows(a: Access, text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    for n in a.nodes { if std.text.ascii_lower_str(n.name).contains(low) || std.text.ascii_lower_str(n.value).contains(low) { return true } }
+    false
+}
+
+/// How well a control fits what the agent asked for: 0 not at all, more is better.
+fn fits(n: Node, want: str, low: str) -> u64 {
+    if n.width <= 0 || n.height <= 0 { return 0 }
+    let name = std.text.ascii_lower_str(n.name)
+    let base: u64 = if n.name == want { 6 } else if name == low { 4 } else if !name.is_empty() && name.contains(low) { 2 } else { 0 }
+    if base == 0 { 0 } else { base + (if n.usable() { 10 } else { 0 }) }
+}
+
+/// The control called `want`: a number such as #12 from the last reading, or a name. Empty when there
+/// is none, several when the name does not tell them apart.
+pub fn Access.find(a: Access, want: str) -> Vec<Node> {
+    let out: Vec<Node> = []
+    if want.starts_with("#") {
+        let id = std.num.parse_u64(want[1..want.len()]) ?? 0
+        for n in a.nodes { if n.id == id { out.push(n.clone()) } }
+        return out
+    }
+    let low = std.text.ascii_lower_str(want)
+    let best: u64 = 0
+    for n in a.nodes {
+        let f = fits(n, want, low)
+        if f == 0 || f < best { continue }
+        if f > best { out.clear() }
+        best = f
+        // A cell around a button of the same name is the same target.
+        let same = false
+        for o in out { if (o.x - n.x).abs() <= 4 && (o.y - n.y).abs() <= 4 { same = true } }
+        if !same { out.push(n.clone()) }
+    }
+    out
+}
+
+pub fn Node.describe(n: Node) -> str { n.line() }
+pub fn Node.disabled(n: Node) -> bool { n.usable() && !n.has(SENSITIVE) && !n.has(ENABLED) }
+pub fn Node.takes_text(n: Node) -> bool { writable(n.role) || n.has(EDITABLE) }
+
+fn sample(id: u64, role: str, name: str, x: i64) -> Node {
+    Node { id, bus: "", path: "", role: role.clone(), name: name.clone(), value: "", x, y: 10, width: 50, height: 20, states: 1u64 << SENSITIVE, parent: std.u64.MAX }
+}
+
+test "names find the control that can be used, exact ones first" {
+    let a = Access.new()
+    a.nodes = [sample(1, "label", "Save", 10), sample(2, "push button", "Save", 100), sample(3, "push button", "Save as", 200), sample(4, "push button", "save all", 300)]
+    assert a.find("Save").len() == 1 && a.find("Save")[0].id == 2
+    assert a.find("SAVE AS")[0].id == 3
+    assert a.find("sav").len() == 3
+    assert a.find("#1")[0].id == 1 && a.find("#9").is_empty() && a.find("Open").is_empty()
+}
+
+test "a button's own label is left out, a state is told" {
+    let a = Access.new()
+    a.nodes = [sample(1, "push button", "Save", 10), Node { parent: 0, ..sample(2, "label", "Save", 10) }, Node { states: 0, ..sample(3, "push button", "Next", 90) }]
+    assert a.lines() == ["#1 push button \"Save\" (10,10)", "#3 push button \"Next\" (90,10) disabled"]
+}

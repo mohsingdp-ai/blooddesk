@@ -25,6 +25,9 @@ pub struct Computer {
     tree_root: i64
     tree: Vec<i64>
     tree_at: u64
+    access: blooddesk.access.Access
+    /// The controls the agent was told about last.
+    told: Vec<str>
 }
 
 /// How the screen reacted to an action.
@@ -52,7 +55,7 @@ pub fn Computer.open(instance: str, socket: str, move cfg: blooddesk.config.Sett
         before: blooddesk.frame.Frame.empty(), now: blooddesk.frame.Frame.empty(),
         prev: blooddesk.frame.Frame.empty(), shown: blooddesk.frame.Frame.empty(), seen: false, drifted: false,
         awake: false,
-        encoder: blooddesk.png.Encoder.new(), clicked: (-100, -100), tree_root: 0, tree: [], tree_at: 0,
+        encoder: blooddesk.png.Encoder.new(), clicked: (-100, -100), tree_root: 0, tree: [], tree_at: 0, access: blooddesk.access.Access.new(), told: [],
     }
     c.look()?
     c
@@ -257,6 +260,112 @@ pub fn Computer.picture(mut c: Computer, mut png: Vec<u8>) needs { blooddesk.sys
     std.mem.swap(mut c.shown, mut c.now)
     c.seen = true
     c.drifted = false
+}
+
+/// The part of `now` that differs from the agent's last picture as a PNG, and where it is. The whole
+/// screen when most of it changed or there was no picture before.
+pub fn Computer.changed_part(mut c: Computer, mut png: Vec<u8>) -> str needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    let rs = blooddesk.frame.areas(c.shown, c.now, FADE)
+    if rs.is_empty() { return " It looks the same as in your previous picture." }
+    let x0 = c.width
+    let y0 = c.height
+    let x1: u64 = 0
+    let y1: u64 = 0
+    for r in rs {
+        x0 = std.num.min(x0, r.x0)
+        y0 = std.num.min(y0, r.y0)
+        x1 = std.num.max(x1, r.x1)
+        y1 = std.num.max(y1, r.y1)
+    }
+    x0 = x0 - std.num.min(x0, 12)
+    y0 = y0 - std.num.min(y0, 12)
+    x1 = std.num.min(c.width, x1 + 12)
+    y1 = std.num.min(c.height, y1 + 12)
+    if c.shown.width != c.now.width || (x1 - x0) * (y1 - y0) * 10 > c.width * c.height * 6 {
+        c.picture(mut png)?
+        return ""
+    }
+    c.encoder.encode(blooddesk.frame.cut(c.now, x0, y0, x1, y1), mut png)
+    std.mem.swap(mut c.shown, mut c.now)
+    c.seen = true
+    c.drifted = false
+    " The picture is only the part that changed: its top left corner is [$x0, $y0] on the screen, so add that to positions in it."
+}
+
+// --- controls by name ---
+
+/// Reads the controls of the focused window.
+pub fn Computer.read(mut c: Computer) needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let .Some(w) = blooddesk.hypr.active(c.instance)? else { fail blooddesk.sys.die("no window is open on the desktop") }
+    c.access.read(w)?
+}
+
+/// The controls as lines of text: all of them, or what is different from what the agent was told.
+pub fn Computer.report(mut c: Computer, all: bool) -> str needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    c.read()?
+    let now = c.access.lines()
+    let out = ""
+    if now.is_empty() { out = "This window does not describe its controls. Use a screenshot." }
+    else if all || c.told.is_empty() { out = std.text.join(now, "\n") }
+    else {
+        for l in now { if !c.told.contains(l) { out.push("${if out.is_empty() { "" } else { "\n" }}$l") } }
+        let gone: Vec<str> = []
+        for l in c.told {
+            let id = l.split(" ")[0]
+            let still = false
+            for n in now { if n.split(" ")[0] == id { still = true } }
+            if !still { gone.push(id.clone()) }
+        }
+        if !gone.is_empty() { out.push("${if out.is_empty() { "" } else { "\n" }}Gone: ${std.text.join(gone, " ")}") }
+        if out.is_empty() { out = "No control changed." }
+    }
+    if c.access.cut { out.push("\n(More controls than can be listed; the rest is left out.)") }
+    c.told = move now
+    out
+}
+
+/// Finds the control the agent named, giving it up to two seconds to appear and to become usable.
+pub fn Computer.locate(mut c: Computer, want: str) -> blooddesk.access.Node needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let start = std.sys.Clock.now()
+    loop {
+        c.read()?
+        let found = c.access.find(want)
+        // A program that just started may not have introduced itself yet.
+        let last = std.sys.Clock.now() - start > blooddesk.sys.ms(if c.access.nodes.is_empty() { 1000 } else { 2000 })
+        if found.len() == 1 && !found[0].disabled() {
+            if found[0].x >= 0 && found[0].y >= 0 && found[0].x < c.width.to_i64() && found[0].y < c.height.to_i64() { return found[0].clone() }
+            fail blooddesk.sys.die("'$want' is outside the screen; scroll to it or move its window")
+        }
+        if found.len() > 1 {
+            let list = ""
+            for n in found { if list.len() < 900 { list.push("\n${n.describe()}") } }
+            fail blooddesk.sys.die("'$want' fits several controls, use the number of one:$list")
+        }
+        if last && found.len() == 1 { fail blooddesk.sys.die("'$want' is disabled") }
+        if last {
+            fail blooddesk.sys.die(if c.access.lines().is_empty() { "this window does not describe its controls; use a screenshot and coordinates" } else { "nothing called '$want' shows; use the read action to see what does" })
+        }
+        c.s.pump(20)?
+    }
+}
+
+/// Waits up to `seconds` until `text` shows in a control of the focused window or in a window title.
+pub fn Computer.wait_for(mut c: Computer, text: str, seconds: f64) -> Option<u64> needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let start = std.sys.Clock.now()
+    let limit = (seconds * 1000000000.0).to_u64()
+    let low = std.text.ascii_lower_str(text)
+    loop {
+        let there = false
+        for w in move blooddesk.hypr.windows(c.instance)? { if std.text.ascii_lower_str(w.title).contains(low) { there = true } }
+        if !there && blooddesk.hypr.active(c.instance)? is .Some(w) {
+            c.access.read(w)?
+            there = c.access.shows(text)
+        }
+        let spent = std.sys.Clock.now() - start
+        if there { return .Some(spent / 1000000) }
+        if spent >= limit { return .None }
+        c.s.pump(30)?
+    }
 }
 
 // --- mouse ---

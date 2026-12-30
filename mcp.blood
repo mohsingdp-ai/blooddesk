@@ -13,7 +13,8 @@ pub struct Args {
     amount: u64 = 3
     seconds: f64 = 1.0
     area: Vec<i64>
-    picture: bool = true
+    /// A control by name or number, instead of a position.
+    target: str = ""
 }
 
 fn malformed(e: std.json.Bad) -> blooddesk.sys.Fail { blooddesk.sys.die("bad arguments: $e") }
@@ -35,10 +36,27 @@ pub fn Args.read(c: std.json.Cursor) -> Args fails { blooddesk.sys.Fail } {
             action: c.str_or("action", "")?,
             at: pair(numbers(c, "coordinate")?), from: pair(numbers(c, "start_coordinate")?),
             text: c.str_or("text", "")?, direction: c.str_or("scroll_direction", "down")?,
-            amount: c.u64_or("scroll_amount", 3)?, seconds: c.f64_or("duration", 1.0)?,
-            area: numbers(c, "region")?, picture: c.bool_or("screenshot", true)?,
+            amount: c.u64_or("scroll_amount", 3)?, seconds: c.f64_or("duration", if c.str_or("action", "")? == "wait_for" { 10.0 } else { 1.0 })?,
+            area: numbers(c, "region")?, target: c.str_or("target", "")?,
         }
     } catch { e => fail malformed(e) }
+}
+
+/// What to answer after acting: a picture of the screen, a picture of the part that changed, the
+/// controls that changed as text, or only what was done.
+@derive(Copy, Eq)
+pub enum Show { Picture, Changes, Text, Nothing }
+
+pub fn show_of(c: std.json.Cursor, usual: Show) -> Show fails { blooddesk.sys.Fail } {
+    let word = c.str_or("reply", "") catch { e => fail malformed(e) }
+    match word {
+        "" => if c.bool_or("screenshot", usual == .Picture) catch { e => fail malformed(e) } { .Picture } else { .Nothing },
+        "picture" => .Picture,
+        "changes" => .Changes,
+        "text" => .Text,
+        "none" => .Nothing,
+        _ => fail blooddesk.sys.die("reply must be picture, changes, text or none"),
+    }
 }
 
 fn needed(p: Option<(i64, i64)>, key: str) -> (i64, i64) fails { blooddesk.sys.Fail } {
@@ -48,7 +66,7 @@ fn needed(p: Option<(i64, i64)>, key: str) -> (i64, i64) fails { blooddesk.sys.F
 
 /// Whether an action only looks and so needs no waiting afterwards.
 pub fn looks(action: str) -> bool {
-    match action { "screenshot" | "cursor_position" | "wait" | "zoom" | "wait_for_change" => true, _ => false }
+    match action { "screenshot" | "cursor_position" | "wait" | "zoom" | "wait_for_change" | "wait_for" | "read" => true, _ => false }
 }
 
 /// Sends the input of one action. Returns the sentence that describes it, and where a click landed.
@@ -92,6 +110,17 @@ fn act(mut c: blooddesk.computer.Computer, a: Args) -> (str, Option<(i64, i64)>)
             c.scroll(here.0, here.1, a.direction, n)?
             ("Scrolled ${a.direction} $n at [${here.0}, ${here.1}].", .None)
         }
+        "fill" => {
+            let p = needed(a.at, "target or coordinate")?
+            c.click(p.0, p.1, blooddesk.computer.LEFT, 1)?
+            c.ready()?
+            c.press("ctrl+a")?
+            if a.text.is_empty() { c.press("Delete")? } else {
+                c.ready()?
+                if c.type_text(a.text)? is .Ignored { fail blooddesk.sys.die("the text was not entered: the control does not take text") }
+            }
+            (if a.target.is_empty() { "Filled the field at [${p.0}, ${p.1}]." } else { "Filled '${a.target}'." }, .None)
+        }
         "type" => {
             if a.text.is_empty() { fail blooddesk.sys.die("type needs text") }
             let n: u64 = 0
@@ -123,16 +152,25 @@ fn calm(a: Args) -> u64 {
 }
 
 /// Runs steps in order, waiting for the application between them, and pictures the end result.
-pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, picture: bool) -> Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, show: Show) -> Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
     let reply = Reply { text: "", png: [], has_png: false }
     let last = steps[steps.len() - 1]
+    // Every answer but the shortest describes the screen after it came to rest.
+    let picture = show != .Nothing
     let compare = picture && !looks(last.action)
     let stale = c.seen && c.drifted && !looks(steps[0].action)
     c.wake(true)?
     let sent: u64 = 0
     let spot: Option<(i64, i64)> = .None
     for i in 0..steps.len() {
-        let a = steps[i]
+        let a = Args { ..steps[i].clone() }
+        if !a.target.is_empty() && !looks(a.action) {
+            let n = c.locate(a.target) catch { e => {
+                if steps.len() == 1 { fail e }
+                fail blooddesk.sys.die("step ${i + 1} of ${steps.len()} (${a.action}) failed, later steps were not run: ${e.msg}")
+            } }
+            a.at = .Some((n.x, n.y))
+        }
         if i > 0 { reply.text.push("\n") }
         match a.action {
             "screenshot" => reply.text.push("Screen ${c.width}x${c.height}."),
@@ -146,6 +184,14 @@ pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, picture: bool) 
                     c.s.pump(std.num.min(100, (until - std.sys.Clock.now()) / 1000000 + 1).to_i32())?
                 }
                 reply.text.push("Waited.")
+            }
+            "read" => reply.text.push(c.report(true)?),
+            "wait_for" => {
+                if a.text.is_empty() { fail blooddesk.sys.die("wait_for needs text") }
+                match c.wait_for(a.text, std.num.clamp(a.seconds, 0.0, 30.0))? {
+                    .Some(ms) => reply.text.push("'${a.text}' showed after $ms ms."),
+                    .None => fail blooddesk.sys.die("${if steps.len() == 1 { "" } else { "step ${i + 1} of ${steps.len()}: " }}'${a.text}' did not show within ${a.seconds} s${if i + 1 < steps.len() { "; later steps were not run" } else { "" }}"),
+                }
             }
             "wait_for_change" => {
                 let o = c.wait_for_change(std.num.clamp(a.seconds, 0.0, 30.0))?
@@ -182,8 +228,10 @@ pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, picture: bool) 
     }
     if picture && !reply.has_png {
         if compare { reply.text.push(c.settle(sent, spot, calm(last))?.text()) } else { c.look()? }
-        c.picture(mut reply.png)?
-        reply.has_png = true
+        if show == .Text && last.action != "read" { reply.text.push("\n${c.report(false)?}") }
+        else if show == .Changes { reply.text.push(c.changed_part(mut reply.png)?) }
+        else if show == .Picture { c.picture(mut reply.png)? }
+        reply.has_png = !reply.png.is_empty()
     }
     if steps[steps.len() - 1].at is .Some(p) { c.clicked = p }
     if stale { reply.text.push(" Note: the screen had changed again after your previous picture, before this action.") }

@@ -1,0 +1,239 @@
+/// A small D-Bus client: many calls at once over one connection, answers collected together.
+namespace blooddesk.bus
+
+pub struct Bus {
+    fd: i32
+    serial: u32
+    out: std.bytes.Bytes
+    inb: std.bytes.Bytes
+    /// Our own unique name.
+    name: str
+}
+
+/// One answer. `error` is empty when the call worked.
+pub struct Answer { error: str, data: Vec<u8> }
+
+/// Reads values out of a message body in order.
+pub struct Reader { data: Vec<u8>, at: u64 }
+
+pub fn Answer.reader(a: Answer) -> Reader { Reader { data: a.data.clone(), at: 0 } }
+
+fn Reader.align(mut r: Reader, n: u64) { r.at = (r.at + n - 1) / n * n }
+
+pub fn Reader.u32(mut r: Reader) -> u32 {
+    r.align(4)
+    if r.at + 4 > r.data.len() {
+        r.at = r.data.len()
+        return 0
+    }
+    let v = r.data[r.at].to_u32() | (r.data[r.at + 1].to_u32() << 8) | (r.data[r.at + 2].to_u32() << 16) | (r.data[r.at + 3].to_u32() << 24)
+    r.at += 4
+    v
+}
+
+pub fn Reader.i32(mut r: Reader) -> i32 { r.u32().to_i32() }
+
+pub fn Reader.text(mut r: Reader) -> str {
+    let n = r.u32().to_u64()
+    if r.at + n + 1 > r.data.len() {
+        r.at = r.data.len()
+        return ""
+    }
+    let s = std.text.from_utf8_lossy(r.data.view_of()[r.at..r.at + n])
+    r.at += n + 1
+    s
+}
+
+/// Skips the signature in front of a variant's value.
+pub fn Reader.variant(mut r: Reader) { if r.at < r.data.len() { r.at += r.data[r.at].to_u64() + 2 } }
+
+/// The end of an array whose length comes next. Its elements start on an `align` boundary.
+pub fn Reader.array(mut r: Reader, align: u64) -> u64 {
+    let n = r.u32().to_u64()
+    r.align(align)
+    std.num.min(r.data.len(), r.at + n)
+}
+
+/// Moves to the next structure, which starts on an 8-byte boundary.
+pub fn Reader.item(mut r: Reader) { r.align(8) }
+
+fn pad(mut b: std.bytes.Bytes, n: u64) { while b.len() % n != 0 { b.push_byte(0) } }
+
+pub fn push_text(mut b: std.bytes.Bytes, s: str) {
+    pad(mut b, 4)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+/// The first Unix socket in a D-Bus address list.
+fn socket_of(address: str) -> str {
+    for part in address.split(";") {
+        if !part.starts_with("unix:") { continue }
+        let options = part.replace("unix:", "").split(",")
+        for kv in options {
+            if kv.starts_with("path=") { return kv[5..kv.len()].clone() }
+        }
+    }
+    ""
+}
+
+pub fn Bus.open(address: str) -> Bus needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let path = socket_of(address)
+    if path.is_empty() { fail blooddesk.sys.die("no usable D-Bus address: $address") }
+    let fd = blooddesk.sys.dial(path)?
+    // The kernel tells the bus who we are; the identity in the greeting only has to agree.
+    let uid = ""
+    for line in (std.sys.Fs.read_text("/proc/self/status") catch { _ => "" }).lines() {
+        if line.starts_with("Uid:") { uid = (line[4..line.len()].trim().split("\t"))[0].clone() }
+    }
+    let hex = std.bytes.Bytes.new()
+    for i in 0..uid.len() { hex.push_hex(uid.byte(i).to_u64(), 2, .Lower) }
+    let greeting = "\0AUTH EXTERNAL ${hex.to_str() ?? ""}\r\n"
+    let _ = blooddesk.sys.write_all(fd, greeting, 2000)
+    let reply: Vec<u8> = Vec.filled(512, 0)
+    let n: i64 = if blooddesk.sys.readable(fd, 2000) { blooddesk.sys.Sys.read(fd, mut reply) } else { 0 }
+    if n < 2 || reply[0] != 'O' || reply[1] != 'K' {
+        let _ = blooddesk.sys.Sys.close(fd)
+        fail blooddesk.sys.die("the desktop's D-Bus refused us")
+    }
+    let _ = blooddesk.sys.write_all(fd, "BEGIN\r\n", 2000)
+    let b = Bus { fd, serial: 0, out: std.bytes.Bytes.new(), inb: std.bytes.Bytes.new(), name: "" }
+    let hello = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", std.bytes.Bytes.new())
+    let got = b.collect(1, hello, 2000)?
+    let first = got[0].reader()
+    b.name = first.text()
+    b
+}
+
+pub fn Bus.close(b: Bus) needs { blooddesk.sys.Sys } { let _ = blooddesk.sys.Sys.close(b.fd) }
+
+fn field(mut m: std.bytes.Bytes, code: u8, kind: str, value: str) {
+    pad(mut m, 8)
+    m.push_bytes([code, 1])
+    m.push_str(kind)
+    m.push_byte(0)
+    push_text(mut m, value)
+}
+
+/// Queues a call and returns its number. Numbers go up by one.
+pub fn Bus.call(mut b: Bus, to: str, path: str, interface: str, member: str, signature: str, body: std.bytes.Bytes) -> u32 {
+    b.serial += 1
+    // Built on its own, because padding counts from the start of the message.
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(['l', 1, 0, 1])
+    m.push_u32_le(body.len().to_u32())
+    m.push_u32_le(b.serial)
+    m.push_u32_le(0)
+    field(mut m, 1, "o", path)
+    field(mut m, 6, "s", to)
+    field(mut m, 2, "s", interface)
+    field(mut m, 3, "s", member)
+    if !signature.is_empty() {
+        pad(mut m, 8)
+        m.push_bytes([8, 1, 'g', 0, signature.len().to_u8()])
+        m.push_str(signature)
+        m.push_byte(0)
+    }
+    m.put_u32_le(12, (m.len() - 16).to_u32())
+    pad(mut m, 8)
+    b.out.push_bytes(m.view_of())
+    b.out.push_bytes(body.view_of())
+    b.serial
+}
+
+/// Queues reading a property.
+pub fn Bus.property(mut b: Bus, to: str, path: str, interface: str, name: str) -> u32 {
+    let body = std.bytes.Bytes.new()
+    push_text(mut body, interface)
+    push_text(mut body, name)
+    b.call(to, path, "org.freedesktop.DBus.Properties", "Get", "ss", body)
+}
+
+/// Sends what is queued and waits for the answers to calls `first..=last`. Those that do not come
+/// within `limit_ms` carry an error.
+pub fn Bus.collect(mut b: Bus, first: u32, last: u32, limit_ms: u64) -> Vec<Answer> needs { blooddesk.sys.Sys, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    let out: Vec<Answer> = []
+    if last < first { return out }
+    for i in first..=last { out.push(Answer { error: "no answer", data: [] }) }
+    let missing = out.len()
+    let until = std.sys.Clock.now() + blooddesk.sys.ms(limit_ms)
+    let chunk: Vec<u8> = Vec.filled(65536, 0)
+    let sent: u64 = 0
+    while missing > 0 {
+        // Send in parts and read in between, so that neither side waits for the other.
+        if sent < b.out.len() {
+            let end = std.num.min(b.out.len(), sent + 16384)
+            if !blooddesk.sys.write_all(b.fd, b.out.view_of()[sent..end], 2000) { fail blooddesk.sys.die("lost the desktop's D-Bus") }
+            sent = end
+        }
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        let wait = if sent < b.out.len() { 0 } else { ((until - now) / 1000000 + 1).to_i32() }
+        if !blooddesk.sys.readable(b.fd, wait) { continue }
+        let n = blooddesk.sys.Sys.read(b.fd, mut chunk)
+        if n <= 0 { fail blooddesk.sys.die("lost the desktop's D-Bus") }
+        b.inb.push_bytes(chunk.view_of()[0..n.to_u64()])
+        let at: u64 = 0
+        while b.message(at) is .Some(m) {
+            if m.reply >= first && m.reply <= last && (m.kind == 2 || m.kind == 3) {
+                let i = (m.reply - first).to_u64()
+                if out[i].error == "no answer" { missing -= 1 }
+                let data: Vec<u8> = []
+                data.push_bytes(b.inb.view_of()[m.body..m.end])
+                out[i] = Answer { error: if m.kind == 3 { "refused" } else { "" }, data: move data }
+            }
+            at = m.end
+        }
+        b.inb.consume(at)
+    }
+    b.out.clear()
+    out
+}
+
+@derive(Copy)
+struct Message { kind: u8, reply: u32, body: u64, end: u64 }
+
+fn Bus.word(b: Bus, at: u64) -> u32 {
+    b.inb.byte(at).to_u32() | (b.inb.byte(at + 1).to_u32() << 8) | (b.inb.byte(at + 2).to_u32() << 16) | (b.inb.byte(at + 3).to_u32() << 24)
+}
+
+/// The complete message at `at`, if it has arrived.
+fn Bus.message(b: Bus, at: u64) -> Option<Message> {
+    if b.inb.len() < at + 16 { return .None }
+    let body_len = b.word(at + 4).to_u64()
+    let fields = b.word(at + 12).to_u64()
+    let body = at + 16 + (fields + 7) / 8 * 8
+    if b.inb.len() < body + body_len { return .None }
+    let reply: u32 = 0
+    let i: u64 = 0
+    while i + 4 <= fields {
+        // Every field is (code, signature of one letter, value).
+        let p = at + 16 + i
+        let kind = b.inb.byte(p + 2)
+        if b.inb.byte(p) == 5 { reply = b.word(p + 4) }
+        i += if kind == 'u' { 8 } else if kind == 'g' { 4 + 1 + b.inb.byte(p + 4).to_u64() + 1 } else { 8 + b.word(p + 4).to_u64() + 1 }
+        i = (i + 7) / 8 * 8
+    }
+    .Some(Message { kind: b.inb.byte(at + 1), reply, body, end: body + body_len })
+}
+
+test "a body reads back in order, with its padding" {
+    let b = std.bytes.Bytes.new()
+    push_text(mut b, "ab")
+    b.push_bytes([1, 'u', 0])
+    pad(mut b, 4)
+    b.push_u32_le(7)
+    let data: Vec<u8> = []
+    data.push_bytes(b.view_of())
+    let r = Reader { data: move data, at: 0 }
+    assert r.text() == "ab"
+    r.variant()
+    assert r.u32() == 7
+    assert r.u32() == 0 && r.text() == ""
+}
+
+test "only socket paths are used from an address" {
+    assert socket_of("tcp:host=x;unix:path=/run/a,guid=1") == "/run/a"
+    assert socket_of("unix:abstract=/x") == ""
+}
