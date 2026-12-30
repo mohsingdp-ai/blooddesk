@@ -34,15 +34,15 @@ pub struct Outcome {
     after_ms: u64 = 0
     moving: bool = false
     busy: bool = false
-    /// Only one area changed, and we did not wait for more.
-    one_place: bool = false
+    /// Only a small part changed, such as a control and its focus, and we did not wait for more.
+    little: bool = false
 }
 
 pub fn Outcome.text(o: Outcome) -> str {
     if o.busy { return " The application is still busy; take another screenshot before relying on this one." }
     if o.moving { return " The screen is still changing." }
     if !o.changed { return " Nothing visible changed." }
-    " Screen changed after ${o.after_ms} ms${if o.one_place { ", in one place so far" } else { "" }}."
+    " Screen changed after ${o.after_ms} ms${if o.little { ", in a small part so far" } else { "" }}."
 }
 
 pub fn Computer.open(instance: str, socket: str, move cfg: blooddesk.config.Settings) -> Computer needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
@@ -74,13 +74,13 @@ pub fn Computer.remember(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe,
 pub fn Computer.watch_drift(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
     if !c.seen || c.drifted { return }
     c.look()?
-    c.drifted = c.beyond_feedback(c.shown, c.now, c.clicked)
+    c.drifted = c.beyond_feedback(c.shown, c.now, blooddesk.frame.areas(c.shown, c.now, FADE), c.clicked)
 }
 
-/// Whether more changed than controls showing that they were pressed at `spot` or at the click
+/// Whether the changed areas `rs` are more than controls showing that they were pressed at `spot` or at the click
 /// before, or that they gained or lost the focus.
-fn Computer.beyond_feedback(c: Computer, a: blooddesk.frame.Frame, b: blooddesk.frame.Frame, spot: (i64, i64)) -> bool {
-    for r in blooddesk.frame.areas(a, b, FADE) {
+fn Computer.beyond_feedback(c: Computer, a: blooddesk.frame.Frame, b: blooddesk.frame.Frame, rs: Vec<blooddesk.frame.Area>, spot: (i64, i64)) -> bool {
+    for r in rs {
         if !r.control_at(spot, c.width) && !r.control_at(c.clicked, c.width) && !blooddesk.frame.rim(a, b, r, FADE) { return true }
     }
     false
@@ -105,6 +105,7 @@ fn Computer.busy(mut c: Computer, pid: i64, elapsed: u64) -> bool needs { std.sy
     if pid <= 0 { return false }
     if blooddesk.proc.working(pid) { return true }
     if elapsed > blooddesk.sys.ms(500) { return false }
+    if blooddesk.proc.threads_working(pid) { return true }
     let t = std.sys.Clock.now()
     // A click may start a helper, so look for new ones often where that is cheap.
     if c.tree_root != pid || t - c.tree_at > blooddesk.sys.ms(if c.tree.len() < 8 { 8 } else { 300 }) {
@@ -113,6 +114,16 @@ fn Computer.busy(mut c: Computer, pid: i64, elapsed: u64) -> bool needs { std.sy
         c.tree_at = t
     }
     for p in c.tree { if blooddesk.proc.working(p) { return true } }
+    false
+}
+
+/// Whether the application has helper processes that may take part in drawing. GTK's image loaders
+/// stay around in a sandbox after loading an icon and do not.
+fn Computer.has_helpers(c: Computer) -> bool needs { std.sys.Fs } {
+    for p in c.tree {
+        let name = blooddesk.proc.name(p)
+        if name != "bwrap" && !name.starts_with("glycin") { return true }
+    }
     false
 }
 
@@ -143,50 +154,71 @@ fn Computer.rested(mut c: Computer, idle_ns: u64) needs { blooddesk.sys.Sys, std
 /// have been still for `calm_ms`, or longer.
 pub fn Computer.settle(mut c: Computer, sent: u64, spot: Option<(i64, i64)>, calm_ms: u64) -> Outcome needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
     let ms = blooddesk.sys.ms(1)
-    let patience = c.cfg.int("settle_ms") * ms
-    c.s.round_trip()?
     let window = blooddesk.hypr.active(c.instance)?
     let pid = match window { .Some(w) => w.pid, .None => 0 }
-    // Longer than one frame at 60 Hz, the pace of X11 applications and browsers.
-    let hold = std.num.max(calm_ms, 25) * ms
+    // X11 applications draw at 60 Hz at most. Browsers pass every change through several processes,
+    // which all look idle in between. Both can pause for a frame halfway.
+    let _ = c.busy(pid, 0)
+    let helpers = pid == 0 || (c.tree_root == pid && c.has_helpers())
+    let slow = helpers || (match window { .Some(w) => w.xwayland, .None => true })
+    let patience = std.num.max(c.cfg.int("settle_ms"), if helpers { 100 } else if slow { 50 } else { 0 }) * ms
+    let hold = (if slow { std.num.max(calm_ms, 25) } else if calm_ms >= 50 { calm_ms } else { 3 }) * ms
     let out = Outcome {}
     let still_since = sent
-    // How long nothing happened, leaving out the moments the application was at work. A blinking
-    // caret wakes it every now and then, which must not start the wait over.
+    // How long nothing happened. A blinking caret wakes the application every now and then, which
+    // must not start the wait over; work that goes on does.
     let quiet: u64 = 0
     let last = sent
     let first = true
+    let faded: u64 = 0
+    let worked: u64 = 0
     loop {
+        // Until something changes, wait for that. Then look, which also catches a change that came
+        // between two watches, so every answer rests on a picture taken after the last wait.
+        let look = out.changed || quiet >= patience || (first && !c.s.watching())
         std.mem.swap(mut c.prev, mut c.now)
-        c.look()?
+        let fresh = true
+        if look { c.look()? } else { fresh = c.s.changed(2, mut c.now)? }
+        if !fresh { std.mem.swap(mut c.prev, mut c.now) }
         let t = std.sys.Clock.now()
-        let step = if first { blooddesk.frame.compare(c.before, c.now) } else { blooddesk.frame.compare(c.prev, c.now) }
-        first = false
+        let step = if !fresh { blooddesk.frame.Change {} } else if first { blooddesk.frame.compare(c.before, c.now) } else { blooddesk.frame.compare(c.prev, c.now) }
         // The small steps of a fade do not matter; anything else restarts the wait.
         if !step.trivial() && step.peak > FADE {
             // A second change a frame later is motion, such as smooth scrolling. Its last steps
             // are slow, so wait a few frames.
-            if out.changed && t - still_since > 4 * ms { hold = std.num.max(hold, 50 * ms) }
+            if out.changed && t - still_since > 4 * ms { hold = std.num.max(hold, (if slow { 50 } else { 16 }) * ms) }
             still_since = t
             quiet = 0
         }
+        if step.count > 0 && step.peak <= FADE { faded = t }
         if step.count > 0 && !out.changed {
-            let all = blooddesk.frame.compare(c.before, c.now)
+            let all = if first { step } else { blooddesk.frame.compare(c.before, c.now) }
             if !all.trivial() && all.peak > FADE {
                 out.changed = true
                 out.after_ms = (t - sent) / ms
             }
         }
+        if fresh { first = false }
         // An application that repaints is alive. One that works without painting is not done yet.
         let busy = step.count == 0 && c.busy(pid, t - sent)
-        if busy { still_since = std.sys.Clock.now() } else { quiet += t - last }
+        quiet += t - last
+        if busy {
+            still_since = std.sys.Clock.now()
+            // Work that goes on, other than drawing a fade, will show something in the end.
+            if t - worked < 12 * ms && t - faded > 12 * ms { quiet = 0 }
+            worked = t
+        }
         last = t
         let rest = t - std.num.min(t, still_since)
-        if rest >= hold {
-            if quiet >= patience { return out }
-            if out.changed {
-                if (match spot { .Some(p) => c.beyond_feedback(c.before, c.now, p), .None => true }) {
-                    out.one_place = blooddesk.frame.areas(c.before, c.now, FADE).len() < 2
+        if rest >= hold && look {
+            if !out.changed {
+                if quiet >= patience { return out }
+            } else {
+                let rs = blooddesk.frame.areas(c.before, c.now, FADE)
+                if quiet >= patience || (match spot { .Some(p) => c.beyond_feedback(c.before, c.now, rs, p), .None => true }) {
+                    let size: u64 = 0
+                    for r in rs { size += (r.x1 - r.x0) * (r.y1 - r.y0) }
+                    out.little = size < c.width * c.height / 12
                     return out
                 }
             }
@@ -196,11 +228,13 @@ pub fn Computer.settle(mut c: Computer, sent: u64, spot: Option<(i64, i64)>, cal
             return out
         }
         if t - sent > 5000 * ms {
+            // The answer needs a current picture here too.
+            if !look { c.look()? }
             out.busy = busy
             out.moving = !busy
             return out
         }
-        if t - sent > 60 * ms { c.s.pump(6)? }
+        if look && t - sent > 60 * ms { c.s.pump(6)? }
     }
 }
 

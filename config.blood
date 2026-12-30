@@ -45,7 +45,7 @@ pub fn options() -> Vec<Option_> {
         opt("browser_args", "[]", "Extra arguments for that browser"),
         opt("browser_keyring", "false", "Let that browser use your keyring. With isolate_dbus it then asks for your password at every start"),
         fixed("isolate_dbus", "true", "Give apps on the desktop their own D-Bus session so they open there"),
-        ranged(opt("settle_ms", "400", "Longest wait for a reaction when nothing, or only the clicked control, changed. A clear change ends the wait at once"), 0.0, 10000.0),
+        ranged(opt("settle_ms", "30", "Longest wait for a reaction when nothing, or only the clicked control, changed. A clear change ends the wait at once"), 0.0, 10000.0),
         ranged(opt("open_wait_ms", "10000", "Longest wait for a started app to show its window. It ends as soon as the window is drawn"), 0.0, 60000.0),
         ranged(opt("cursor_glide_ms", "0", "Time the cursor glides to its target, for people watching. 0 jumps"), 0.0, 3000.0),
         ranged(opt("press_ms", "0", "How long a mouse button stays down in a click, for apps that need it"), 0.0, 1000.0),

@@ -31,7 +31,7 @@ pub fn isolate(cfg: blooddesk.config.Settings, command: str) -> str needs { std.
     for c in CHROMIUM { if c == name { chromium = true } }
     if chromium {
         for a in argv { if a.starts_with("--user-data-dir") { return command.clone() } }
-        extra = ["--user-data-dir=$profile", "--no-first-run", "--no-default-browser-check", "--ozone-platform=wayland", "--hide-crash-restore-bubble"]
+        extra = ["--user-data-dir=$profile", "--no-first-run", "--no-default-browser-check", "--ozone-platform=wayland", "--hide-crash-restore-bubble", "--disable-smooth-scrolling"]
         // The private D-Bus has a locked keyring, which Chromium would wait for.
         if blooddesk.desk.isolated(cfg) && !cfg.flag("browser_keyring") { extra.push("--password-store=basic") }
     } else if name == "firefox" && !argv.contains("--profile") && !argv.contains("-profile") {

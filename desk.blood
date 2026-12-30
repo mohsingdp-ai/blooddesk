@@ -156,6 +156,19 @@ pub fn start(cfg: blooddesk.config.Settings) -> State needs { blooddesk.sys.Sys,
     fail problem
 }
 
+/// Turns off the fades of GTK applications on X11, which only delay the picture of a result. Those
+/// on Wayland follow the user's own setting, as does everyone who set this in settings.ini.
+fn calm_gtk(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = "$dir/config"
+    try {
+        for v in ["gtk-3.0", "gtk-4.0"] {
+            std.sys.Fs.make_dir_all("$base/$v")?
+            std.sys.Fs.write("$base/$v/settings.ini", std.bytes.of_str("[Settings]\ngtk-enable-animations=0\n"))?
+        }
+    } catch { _ => return "" }
+    "export XDG_CONFIG_DIRS=${blooddesk.shell.quote("$base:${std.sys.Env.var_non_empty("XDG_CONFIG_DIRS") ?? "/etc/xdg"}")}; "
+}
+
 fn launch(cfg: blooddesk.config.Settings, p: Paths) -> State needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { blooddesk.sys.Fail } {
     let command = "Hyprland --config ${blooddesk.shell.quote(p.config)}"
     try {
@@ -170,8 +183,9 @@ fn launch(cfg: blooddesk.config.Settings, p: Paths) -> State needs { blooddesk.s
         }
     } catch { std.sys.IoError { path, .. } => fail blooddesk.sys.die("cannot write $path"), blooddesk.sys.Fail { msg } => fail blooddesk.sys.die(msg) }
     let theme = blooddesk.cursor.ensure(cfg)
-    let environment = if theme.is_empty() { "" } else {
-        "export XCURSOR_PATH=${blooddesk.shell.quote("$theme:${std.sys.Env.var("XCURSOR_PATH") ?? ""}:/usr/share/icons")} XCURSOR_THEME=${blooddesk.cursor.THEME} XCURSOR_SIZE=${cfg.int("cursor_size")}; "
+    let environment = calm_gtk(p.dir)
+    if !theme.is_empty() {
+        environment.push("export XCURSOR_PATH=${blooddesk.shell.quote("$theme:${std.sys.Env.var("XCURSOR_PATH") ?? ""}:/usr/share/icons")} XCURSOR_THEME=${blooddesk.cursor.THEME} XCURSOR_SIZE=${cfg.int("cursor_size")}; ")
     }
     let script = "echo $$$$ > ${blooddesk.shell.quote("${p.dir}/pid")}; unset HYPRCURSOR_THEME HYPRCURSOR_SIZE; ${environment}exec $command > ${blooddesk.shell.quote("${p.dir}/hyprland.log")} 2>&1 < /dev/null"
     let ran = blooddesk.shell.run(["setsid", "-f", "sh", "-c", script], 5)

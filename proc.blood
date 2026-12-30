@@ -22,6 +22,18 @@ pub fn working(pid: i64) -> bool needs { std.sys.Fs } {
     text("/proc/$pid/wchan").contains("nanosleep")
 }
 
+/// Whether a thread other than the first is running. Applications with many threads always have some.
+pub fn threads_working(pid: i64) -> bool needs { std.sys.Fs } {
+    let tasks = std.sys.Fs.list("/proc/$pid/task") catch { _ => [] }
+    if tasks.len() > 24 { return false }
+    for t in tasks {
+        let s = text("/proc/$pid/task/${t.name}/stat")
+        let at = s.rfind(")") ?? 0
+        if at > 0 && at + 2 < s.len() && (s.byte(at + 2) == 'R' || s.byte(at + 2) == 'D') { return true }
+    }
+    false
+}
+
 /// The processes of a session as (process, parent).
 pub fn members(session: i64) -> Vec<(i64, i64)> needs { std.sys.Fs } {
     let out: Vec<(i64, i64)> = []

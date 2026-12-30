@@ -163,10 +163,9 @@ pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, picture: bool) 
                 if compare && i + 1 == steps.len() {
                     if a.at is .Some(p) && a.action != "left_click_drag" {
                         c.move_to(p.0, p.1)?
-                        // Let highlights under the cursor appear first.
-                        c.ready()?
                     }
                     c.remember()?
+                    c.s.watch()?
                 }
                 sent = std.sys.Clock.now()
                 let done = act(mut c, a) catch { e => {

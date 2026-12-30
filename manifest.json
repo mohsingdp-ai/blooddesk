@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "mohsin.blooddesk",
   "name": "Agent Desktop",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "author": "Mohsin",
   "description": "Show or hide the AI agent's desktop, take it over, or stop it",
   "kinds": [

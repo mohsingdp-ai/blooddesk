@@ -8,6 +8,18 @@ blooddesk is a rewrite of [agentdesk](https://github.com/enricofranke/omarchy-co
 Enrico Franke). It keeps the design, tool names, roles and most settings, and replaces the parts
 that took the time.
 
+## Install
+
+Version 0.0.1 is an early release, tested on one Omarchy laptop (Hyprland 0.57.2). The package holds a
+ready program for 64-bit Intel and AMD processors with AVX2:
+
+```sh
+sha256sum -c blooddesk-0.0.1-linux-x86_64.tar.gz.sha256
+tar xzf blooddesk-0.0.1-linux-x86_64.tar.gz
+install -Dm755 blooddesk-0.0.1/bin/blooddesk ~/.local/bin/blooddesk
+blooddesk doctor
+```
+
 ## Build
 
 You need Hyprland 0.56 or newer, Blood 0.0.28 in `~/.blood`, and Clang 21. Blood changes between
@@ -51,30 +63,48 @@ agentdesk spends most of its time in fixed pauses and in starting helper program
 `bench/compare/bench.py` measures both tools on the same tasks, and `bench/compare/reliable.py`
 counts lost input and stale pictures on fast and slow applications.
 
-Medians in ms of 15 rounds on native Wayland, on one laptop. All 1080 results, X11 included, were correct.
+Medians in ms of 15 rounds on native Wayland, on one laptop. The agentdesk columns come from an
+earlier run of the same tasks.
 
 | Task | agentdesk | agentdesk, pauses off | blooddesk | blooddesk, no picture |
 |---|---|---|---|---|
-| Screenshot | 78 | 80 | 9 | |
-| Click | 800 | 179 | 88 | 10 |
-| Click a field, type symbols | 1465 | 421 | 129 | 30 |
-| Click a field, type Urdu | 1248 | 419 | 472 | 8 |
-| Scroll | 904 | 265 | 70 | 5 |
-| Ctrl+S that shows nothing | 529 | 137 | 536 | 3 |
-| Form, 6 calls | 4362 | 1198 | 1243 | 44 |
-| Form, one `batch` | | | 495 | 47 |
+| Screenshot | 78 | 80 | 8 | |
+| Click | 800 | 179 | 47 | 11 |
+| Click a field, type symbols | 1465 | 421 | 85 | 28 |
+| Click a field, type Urdu | 1248 | 419 | 82 | 7 |
+| Scroll | 904 | 265 | 44 | 4 |
+| Ctrl+S that shows nothing | 529 | 137 | 61 | 3 |
+| Form, 6 calls | 4362 | 1198 | 267 | 64 |
+| Form, one `batch` | | | 98 to 228 | 53 |
+
+`bench/compare/cua.py` compares with cua-driver 0.89.0 in one desktop. cua's default tools act on
+named controls and return a picture; its desktop scope acts at positions and returns none.
+
+| Task | cua default | blooddesk, `batch` where it helps | cua desktop scope | blooddesk, no picture |
+|---|---|---|---|---|
+| Screenshot | 42 | 8 | 16 | |
+| Click | 131 | 47 | 79 | 11 |
+| Click a field, type symbols | 109 | 48 to 89 | 275 | 28 |
+| Click a field, type Urdu | 103 | 32 to 62 | 212 | 7 |
+| Scroll | refused | 44 | 120 | 4 |
+| Ctrl+S | refused | 61 | 33 | 3 |
+| Form | 315 | 98 to 228 | 454 | 53 |
+| Ten clicks | 965 | 114 | 783 | 89 |
+
+Ranges are medians of separate runs: single results of these tasks fall into a fast and a slow group,
+for a reason not yet found.
 
 When nothing visible changes, or only the control that was clicked, blooddesk waits `settle_ms` for a
-late result. That is why some rows with a picture gain nothing over agentdesk with its pauses off,
-which returned an outdated picture in every test with a slow application.
+late result: at least 50 ms for X11 applications and 100 ms for browsers. An application that is idle
+for longer before it reacts gives an early picture. Raise `settle_ms` to wait longer.
 
 ## What the reply tells the agent
 
 | Text | Meaning |
 |---|---|
 | Screen changed after N ms. | The picture shows the result. |
-| … in one place so far. | One area changed. More may follow. |
-| Nothing visible changed. | Nothing happened within `settle_ms` (400). |
+| … in a small part so far. | Only something small changed. More may follow. |
+| Nothing visible changed. | Nothing happened within `settle_ms` (30), or 50 to 100 ms for X11 applications and browsers. |
 | The screen is still changing. | An animation or a page load is running. |
 | The application is still busy. | Take another picture before relying on this one. |
 
@@ -101,5 +131,6 @@ timer or the network answers. For that, the `wait_for_change` action waits for t
 ```sh
 BLOOD_CC=$PWD/tools/clang blood test
 python3 bench/compare/bench.py bin/blooddesk wayland 15 out.jsonl && python3 bench/compare/sum.py out.jsonl
+python3 bench/compare/web.py bin/blooddesk 5             # counts unfinished pictures of Chromium
 python3 bench/compare/cycles.py bin/blooddesk 10 busy    # counts crashes left by starting and stopping
 ```
