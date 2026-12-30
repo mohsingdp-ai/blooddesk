@@ -281,9 +281,11 @@ fn Session.fetch(mut s: Session, mut into: blooddesk.frame.Frame) needs { bloodd
 pub fn Session.capture(mut s: Session, area: Option<(u64, u64, u64, u64)>, cursor: bool, mut into: blooddesk.frame.Frame) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
     s.request(area, cursor, false)?
     let until = std.sys.Clock.now() + blooddesk.sys.ms(4000)
+    let soon = std.sys.Clock.now() + blooddesk.sys.ms(20)
     while !s.frame_ready && !s.frame_failed {
-        if std.sys.Clock.now() > until { fail blooddesk.sys.die("screenshot timed out; the desktop is not drawing") }
-        s.pump(200)?
+        let t = std.sys.Clock.now()
+        if t > until { fail blooddesk.sys.die("screenshot timed out; the desktop is not drawing") }
+        if t < soon { s.hurry()? } else { s.pump(200)? }
     }
     s.fetch(mut into)?
 }
@@ -304,10 +306,22 @@ fn Session.unwatch(mut s: Session) {
 /// in `into`. Starts a watch when there is none; a change just before that goes unnoticed.
 pub fn Session.changed(mut s: Session, timeout_ms: i32, mut into: blooddesk.frame.Frame) -> bool needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
     if s.frame == 0 { s.watch()? }
-    if !s.frame_ready && !s.frame_failed { s.pump(timeout_ms)? }
+    let until = std.sys.Clock.now() + blooddesk.sys.ms(timeout_ms.to_u64())
+    while !s.frame_ready && !s.frame_failed && std.sys.Clock.now() < until { s.hurry()? }
     if !s.frame_ready && !s.frame_failed { return false }
     s.fetch(mut into)?
     true
+}
+
+/// Waits a moment for the picture. An idle graphics card runs at its lowest speed, where a capture
+/// takes 7 ms. The kernel speeds it up at once while someone waits for its drawing, which waiting for
+/// the desktop's message does not count as: 3 ms.
+fn Session.hurry(mut s: Session) needs { blooddesk.sys.Sys, std.Unsafe } fails { blooddesk.sys.Fail } {
+    if s.buffer_card < 0 { return s.pump(1)? }
+    s.pump(0)?
+    if s.frame_ready || s.frame_failed { return }
+    s.sync_card(true)
+    s.sync_card(false)
 }
 
 /// A buffer that fits the announced frame, replaced when the frame's size changes. The graphics

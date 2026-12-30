@@ -467,6 +467,21 @@ pub fn note_activity(action: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock
     std.sys.Fs.write(paths().activity, std.bytes.of_str("{\"action\":${std.json.encode(action.clone())},\"at\":${wall()}}")) catch { _ => {} }
 }
 
+/// Tells the live preview where a click went.
+pub fn note_click(x: i64, y: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.write("${paths().dir}/click", std.bytes.of_str("$x $y ${std.sys.Clock.now()}")) catch { _ => {} }
+}
+
+/// The last click, and its age in milliseconds.
+pub fn last_click() -> Option<(i64, i64, u64)> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let v = (std.sys.Fs.read_text("${paths().dir}/click") catch { _ => return .None }).split(" ")
+    if v.len() != 3 { return .None }
+    let at = std.num.parse_u64(v[2]) ?? 0
+    let now = std.sys.Clock.now()
+    if at > now { return .None }
+    .Some((std.num.parse_i64(v[0]) ?? 0, std.num.parse_i64(v[1]) ?? 0, (now - at) / 1000000))
+}
+
 pub fn last_action() -> str needs { std.sys.Env, std.sys.Fs } {
     let text = std.sys.Fs.read_text(paths().activity) catch { _ => "{}" }
     std.json.Cursor.new(text).str_or("action", "") catch { _ => "" }

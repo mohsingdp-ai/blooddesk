@@ -148,6 +148,31 @@ test "a ring around the click is the control, a panel is not" {
     assert !(Area { x0: 0, y0: 0, x1: 400, y1: 300 }).control_at((100, 27), 1280)
 }
 
+/// Draws a circle around (x, y).
+pub fn Frame.ring(mut f: Frame, x: i64, y: i64, radius: u64, colour: (u8, u8, u8)) {
+    let r = radius.to_i64()
+    for dy in 0 - r - 2..=r + 2 {
+        for dx in 0 - r - 2..=r + 2 {
+            let d = dx * dx + dy * dy
+            if d < (r - 2) * (r - 2) || d > (r + 2) * (r + 2) { continue }
+            let px = x + dx
+            let py = y + dy
+            if px < 0 || py < 0 || px >= f.width.to_i64() || py >= f.height.to_i64() { continue }
+            let at = (py.to_u64() * f.width + px.to_u64()) * 4
+            f.px[at] = colour.2
+            f.px[at + 1] = colour.1
+            f.px[at + 2] = colour.0
+        }
+    }
+}
+
+test "a click ring stays on the screen and leaves its middle free" {
+    let f = dotted([])
+    f.ring(95, 5, 10, (1, 2, 3))
+    assert f.px[(5 * 100 + 85) * 4..(5 * 100 + 85) * 4 + 3] == [3u8, 2, 1]
+    assert f.px[(5 * 100 + 95) * 4] == 10
+}
+
 fn dotted(points: [(u64, u64, u8)]) -> Frame {
     let f = Frame { width: 100, height: 60, px: Vec.filled(24000, 10) }
     for p in points { f.px[(p.1 * 100 + p.0) * 4 + 1] = p.2 }

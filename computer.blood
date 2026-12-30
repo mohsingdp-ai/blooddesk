@@ -255,16 +255,33 @@ pub fn Computer.over_text(c: Computer, at: (i64, i64)) -> bool {
 }
 
 /// The newest capture as a PNG, which becomes the agent's current picture.
-pub fn Computer.picture(mut c: Computer, mut png: Vec<u8>) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
-    c.encoder.encode(c.now, mut png)
+pub fn Computer.picture(mut c: Computer, mut png: Vec<u8>) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
+    c.bare()?
+    c.encoder.encode(if c.cfg.flag("screenshot_cursor") { c.now } else { c.prev }, mut png)
     std.mem.swap(mut c.shown, mut c.now)
     c.seen = true
     c.drifted = false
 }
 
+/// Hyprland looks at this setting twice a second, or when a key is used. No program knows this one.
+fn Computer.hide_cursor(mut c: Computer, on: bool) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
+    blooddesk.hypr.eval(c.instance, "hl.config({ cursor = { invisible = $on } })")?
+    c.s.key(240, true)
+    c.s.key(240, false)
+    c.s.round_trip()?
+}
+
+/// Captures the screen into `prev` without the cursor when the user wants it left out of pictures.
+fn Computer.bare(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
+    if c.cfg.flag("screenshot_cursor") { return }
+    c.hide_cursor(true)?
+    defer { c.hide_cursor(false) catch { _ => {} } }
+    c.s.capture(.None, false, mut c.prev)?
+}
+
 /// The part of `now` that differs from the agent's last picture as a PNG, and where it is. The whole
 /// screen when most of it changed or there was no picture before.
-pub fn Computer.changed_part(mut c: Computer, mut png: Vec<u8>) -> str needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+pub fn Computer.changed_part(mut c: Computer, mut png: Vec<u8>) -> str needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
     let rs = blooddesk.frame.areas(c.shown, c.now, FADE)
     if rs.is_empty() { return " It looks the same as in your previous picture." }
     let x0 = c.width
@@ -285,7 +302,8 @@ pub fn Computer.changed_part(mut c: Computer, mut png: Vec<u8>) -> str needs { b
         c.picture(mut png)?
         return ""
     }
-    c.encoder.encode(blooddesk.frame.cut(c.now, x0, y0, x1, y1), mut png)
+    c.bare()?
+    c.encoder.encode(blooddesk.frame.cut(if c.cfg.flag("screenshot_cursor") { c.now } else { c.prev }, x0, y0, x1, y1), mut png)
     std.mem.swap(mut c.shown, mut c.now)
     c.seen = true
     c.drifted = false
@@ -616,7 +634,7 @@ pub fn Computer.wait_for_change(mut c: Computer, seconds: f64) -> Outcome needs 
 }
 
 /// A magnified part of the screen, up to four times larger.
-pub fn Computer.zoom(mut c: Computer, x1: i64, y1: i64, x2: i64, y2: i64, mut png: Vec<u8>) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+pub fn Computer.zoom(mut c: Computer, x1: i64, y1: i64, x2: i64, y2: i64, mut png: Vec<u8>) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
     c.look()?
     let w = c.width.to_i64()
     let h = c.height.to_i64()
@@ -624,5 +642,6 @@ pub fn Computer.zoom(mut c: Computer, x1: i64, y1: i64, x2: i64, y2: i64, mut pn
     let right = std.num.clamp(std.num.max(x1, x2), left + 1, w)
     let top = std.num.clamp(std.num.min(y1, y2), 0, h - 1)
     let bottom = std.num.clamp(std.num.max(y1, y2), top + 1, h)
-    c.encoder.encode(blooddesk.frame.magnify(c.now, left.to_u64(), top.to_u64(), right.to_u64(), bottom.to_u64()), mut png)
+    c.bare()?
+    c.encoder.encode(blooddesk.frame.magnify(if c.cfg.flag("screenshot_cursor") { c.now } else { c.prev }, left.to_u64(), top.to_u64(), right.to_u64(), bottom.to_u64()), mut png)
 }

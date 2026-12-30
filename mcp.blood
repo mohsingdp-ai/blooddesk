@@ -87,6 +87,7 @@ fn act(mut c: blooddesk.computer.Computer, a: Args) -> (str, Option<(i64, i64)>)
             }
             let count: u64 = match a.action { "double_click" => 2, "triple_click" => 3, _ => 1 }
             c.click(here.0, here.1, button, count)?
+            blooddesk.desk.note_click(here.0, here.1)
             ("${a.action} at [${here.0}, ${here.1}].", .Some(here))
         }
         "mouse_move" => {
@@ -113,6 +114,7 @@ fn act(mut c: blooddesk.computer.Computer, a: Args) -> (str, Option<(i64, i64)>)
         "fill" => {
             let p = needed(a.at, "target or coordinate")?
             c.click(p.0, p.1, blooddesk.computer.LEFT, 1)?
+            blooddesk.desk.note_click(p.0, p.1)
             c.ready()?
             c.press("ctrl+a")?
             if a.text.is_empty() { c.press("Delete")? } else {

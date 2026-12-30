@@ -11,6 +11,15 @@ pub struct Termios { input: u32, output: u32, control: u32, local: u32, line: u8
 @derive(Copy)
 pub struct WinSize { rows: u16, cols: u16, width: u16, height: u16 }
 
+/// How long a click stays marked.
+const RING_MS: u64 = 600
+
+/// The parts of a colour such as #ff7a1a.
+fn colour(hex: str) -> (u8, u8, u8) {
+    let n = std.num.parse_u64_radix(hex.replace("#", ""), 16) ?? 0xff7a1a
+    ((n >> 16 & 255).to_u8(), (n >> 8 & 255).to_u8(), (n & 255).to_u8())
+}
+
 enum How { Kitty, Herdr, Blocks }
 
 struct Viewer {
@@ -29,6 +38,8 @@ struct Viewer {
     /// First column, last column and key of each button.
     buttons: Vec<(u64, u64, u8)>
     stop_until: u64
+    /// Red, green and blue of the agent's cursor.
+    accent: (u8, u8, u8)
     image: u64
 }
 
@@ -40,13 +51,27 @@ fn terminal() -> WinSize needs { blooddesk.sys.Sys } {
     if w.rows == 0 || w.cols == 0 { WinSize { rows: 24, cols: 80, width: 0, height: 0 } } else { w }
 }
 
+/// Asks the terminal whether it shows Kitty graphics. The second question is one that every terminal
+/// answers, so a terminal without them does not keep us waiting.
+fn takes_pictures() -> bool needs { blooddesk.sys.Sys } {
+    put("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")
+    let said = ""
+    let chunk: Vec<u8> = Vec.filled(256, 0)
+    while !(said.contains("\x1b[?") && said.ends_with("c")) && blooddesk.sys.readable(0, 300) {
+        let n = blooddesk.sys.Sys.read(0, mut chunk)
+        if n <= 0 { break }
+        said.push(std.text.from_utf8_lossy(chunk.view_of()[0..n.to_u64()]))
+    }
+    said.contains("_Gi=31;OK")
+}
+
 fn pick() -> How needs { blooddesk.sys.Sys, std.sys.Env } {
     if blooddesk.herdr.pane() is .Some(p) {
         let info = blooddesk.herdr.request("pane.graphics.info", "{\"pane_id\":${std.json.encode(p)}}") catch { _ => "" }
-        return if info.contains("cell_width_px") { .Herdr } else { .Blocks }
+        // Newer versions dropped this and pass on what a pane draws instead.
+        if info.contains("cell_width_px") { return .Herdr }
     }
-    let program = std.text.ascii_lower_str(std.sys.Env.var("TERM_PROGRAM") ?? "")
-    if program == "ghostty" || program == "kitty" || program == "wezterm" || std.sys.Env.var("KITTY_WINDOW_ID").is_some() { .Kitty } else { .Blocks }
+    if takes_pictures() { .Kitty } else { .Blocks }
 }
 
 /// The largest box of cells with the picture's proportions, for cells of `cw` by `ch`.
@@ -67,8 +92,9 @@ pub fn run(move cfg: blooddesk.config.Settings, auto: bool) needs { blooddesk.sy
     put("\x1b]2;blooddesk preview\x07\x1b[?25l\x1b[2J\x1b[?1000h\x1b[?1006h")
     let v = Viewer {
         cfg: move cfg, how: pick(), link: [], instance: "", now: blooddesk.frame.Frame.empty(), drawn: blooddesk.frame.Frame.empty(),
-        encoder: blooddesk.png.Encoder.new(), png: [], said: "", size: terminal(), buttons: [], stop_until: 0, image: 1,
+        encoder: blooddesk.png.Encoder.new(), png: [], said: "", size: terminal(), buttons: [], stop_until: 0, accent: (0, 0, 0), image: 1,
     }
+    v.accent = colour(v.cfg.text("accent"))
     v.follow(auto)
     v.clear()
     v.drop_link()
@@ -101,7 +127,7 @@ fn Viewer.drop_link(mut v: Viewer) needs { blooddesk.sys.Sys } {
 }
 
 /// Takes a new picture. False while there is none.
-fn Viewer.look(mut v: Viewer, s: blooddesk.desk.State) -> bool needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } {
+fn Viewer.look(mut v: Viewer, s: blooddesk.desk.State) -> bool needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     try {
         if v.instance != s.instance || v.link.is_empty() {
             v.drop_link()
@@ -109,6 +135,9 @@ fn Viewer.look(mut v: Viewer, s: blooddesk.desk.State) -> bool needs { blooddesk
             v.instance = s.instance.clone()
         }
         v.link[0].capture(.None, true, mut v.now)?
+        if v.cfg.flag("click_ring") && blooddesk.desk.last_click() is .Some(c) {
+            if c.2 < RING_MS { v.now.ring(c.0, c.1, 10 + c.2 * 26 / RING_MS, v.accent) }
+        }
         true
     } catch { _ => {
         v.drop_link()
