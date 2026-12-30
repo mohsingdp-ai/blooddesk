@@ -77,6 +77,16 @@ pub fn run(argv: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } {
     }
 }
 
+/// Runs a shell command that talks to the user in this terminal.
+pub fn interactive(line: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", line.clone()]
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    done.is_some()
+}
+
 test "split follows the shell's quoting" {
     assert split("a 'b c' \"d \\\" e\" f\\ g ''")? == ["a", "b c", "d \" e", "f g", ""]
     assert split(quote_all(["it's", "a b", "", "سلام"]))? == ["it's", "a b", "", "سلام"]

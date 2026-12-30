@@ -1,5 +1,88 @@
-/// The command line.
+/// The command line: runs the desktop and drives it by hand. Commands follow agentdesk's.
 namespace blooddesk.cli
+
+const HELP: str = """
+blooddesk: a private desktop for AI agents
+
+  mcp [--role NAME]                    serve an agent over stdin and stdout
+  start [--show|--hidden]   stop   restart   status [--json]
+  show   hide   toggle                 the desktop's window on your screen
+  takeover   release   control         use it with your own mouse and keyboard, hand it back, or switch
+  watch [--auto]   preview             live picture in this terminal, or docked in Herdr
+
+  open URL   open --cmd 'COMMAND'      start the browser or an app on the desktop
+  screenshot [-o FILE]
+  click X Y [--button left|right|middle] [--count N]
+  move X Y   type TEXT   key COMBO   scroll X Y up|down|left|right [N]
+  windows [list|focus|move|resize|maximize|center|fullscreen|close] [WINDOW] [--x N --y N --width N --height N]
+
+  config show [--json] | keys | get KEY | set KEY VALUE... | unset KEY | check | edit | path
+  role list | show NAME | permissions | set NAME ... | allow NAME PERMISSION... | deny NAME PERMISSION...
+       remove NAME | assign AGENT ROLE | unassign AGENT | default ROLE
+  agents   doctor   cursor-preview [-o FILE]   version
+"""
+
+/// A parsed command line: plain words, and options with their values.
+pub struct Line { words: Vec<str>, options: Vec<(str, Vec<str>)> }
+
+/// Splits words from options. `takes` names the known options: `--x=` takes one value, `--x*` any
+/// number, `--x` none. After `--` everything is a word.
+pub fn parse(args: Vec<str>, takes: Vec<str>) -> Line fails { blooddesk.sys.Fail } {
+    let out = Line { words: [], options: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" {
+            while i < args.len() {
+                out.words.push(args[i].clone())
+                i += 1
+            }
+        } else if a.starts_with("-") && a.len() > 1 {
+            let values: Vec<str> = []
+            if takes.contains("$a=") {
+                if i == args.len() { fail blooddesk.sys.die("$a needs a value") }
+                values.push(args[i].clone())
+                i += 1
+            } else if takes.contains("$a*") {
+                while i < args.len() && !args[i].starts_with("--") {
+                    values.push(args[i].clone())
+                    i += 1
+                }
+            } else if !takes.contains(a) { fail blooddesk.sys.die("unknown option $a") }
+            out.options.push((move a, move values))
+        } else { out.words.push(move a) }
+    }
+    out
+}
+
+pub fn Line.has(l: Line, name: str) -> bool { l.all(name).is_some() }
+
+pub fn Line.all(l: Line, name: str) -> Option<Vec<str>> {
+    for o in l.options { if o.0 == name { return .Some(o.1.clone()) } }
+    .None
+}
+
+pub fn Line.one(l: Line, name: str, fallback: str) -> str {
+    match l.all(name) { .Some(v) if !v.is_empty() => v[0].clone(), _ => fallback.clone() }
+}
+
+pub fn Line.word(l: Line, i: u64, what: str) -> str fails { blooddesk.sys.Fail } {
+    if i >= l.words.len() { fail blooddesk.sys.die("$what is missing; see `blooddesk help`") }
+    l.words[i].clone()
+}
+
+fn number(s: str) -> i64 fails { blooddesk.sys.Fail } {
+    std.num.parse_i64(s) ?? fail blooddesk.sys.die("'$s' is not a whole number")
+}
+
+fn Line.number(l: Line, i: u64, what: str) -> i64 fails { blooddesk.sys.Fail } { number(l.word(i, what)?)? }
+
+fn Line.maybe(l: Line, name: str) -> Option<i64> fails { blooddesk.sys.Fail } {
+    if l.has(name) { .Some(number(l.one(name, ""))?) } else { .None }
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") catch { _ => {} } }
 
 pub fn run(args: Vec<str>) -> u8 needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     command(args) catch { e => {
@@ -8,16 +91,215 @@ pub fn run(args: Vec<str>) -> u8 needs { blooddesk.sys.Sys, std.Unsafe, std.sys.
     } }
 }
 
+/// A connection for one command by hand.
+fn connect(cfg: blooddesk.config.Settings) -> blooddesk.computer.Computer needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let s = blooddesk.desk.require()?
+    blooddesk.computer.Computer.open(s.instance, s.socket, cfg.clone())?
+}
+
+pub fn toggle_window(cfg: blooddesk.config.Settings) needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    let s = blooddesk.desk.require()?
+    if blooddesk.desk.visible(s)? { blooddesk.desk.hide()? } else { blooddesk.desk.show(cfg)? }
+}
+
 fn command(args: Vec<str>) -> u8 needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blooddesk.sys.Fail } {
     let name = if args.is_empty() { "help" } else { args[0].clone() }
+    let rest = if args.is_empty() { [] } else { args.slice(1, args.len()) }
     match name {
-        "mcp" => blooddesk.server.serve(if args.len() > 2 && args[1] == "--role" { args[2].clone() } else { std.sys.Env.var("BLOODDESK_ROLE") ?? "" }),
-        "start" => { let _ = blooddesk.desk.start(blooddesk.config.load()?)? }
-        "stop" => blooddesk.desk.stop(),
-        "show" => blooddesk.desk.show(blooddesk.config.load()?)?,
+        "help" | "--help" | "-h" => {
+            say(HELP.trim())
+            return 0
+        }
+        "version" | "--version" => {
+            say(blooddesk.VERSION)
+            return 0
+        }
+        "mcp" => {
+            let l = parse(rest, ["--role="])?
+            blooddesk.server.serve(l.one("--role", std.sys.Env.var("BLOODDESK_ROLE") ?? ""))
+            return 0
+        }
+        "clip-share" => {
+            blooddesk.clipboard.serve(args[1], args[2])?
+            return 0
+        }
+        "config" | "role" | "agents" => return blooddesk.admin.run(name, rest)?,
+        "stop" => {
+            say(if blooddesk.desk.stop() { "stopped" } else { "not running" })
+            return 0
+        }
+        _ => {}
+    }
+    let cfg = blooddesk.config.load()?
+    match name {
+        "start" => {
+            let l = parse(rest, ["--show", "--hidden"])?
+            let _ = blooddesk.desk.start(cfg)?
+            if l.has("--show") || (!l.has("--hidden") && !cfg.flag("start_hidden")) { blooddesk.desk.show(cfg)? }
+        }
+        "restart" => {
+            let _ = blooddesk.desk.stop()
+            let _ = blooddesk.desk.start(cfg)?
+            if !cfg.flag("start_hidden") { blooddesk.desk.show(cfg)? }
+        }
+        "show" => {
+            let _ = blooddesk.desk.start(cfg)?
+            blooddesk.desk.show(cfg)?
+        }
         "hide" => blooddesk.desk.hide()?,
-        "clip-share" => blooddesk.clipboard.serve(args[1], args[2])?,
-        _ => fail blooddesk.sys.die("unknown command '$name'"),
+        "toggle" => {
+            if blooddesk.desk.state().is_some() { toggle_window(cfg)? } else {
+                let _ = blooddesk.desk.start(cfg)?
+                blooddesk.desk.show(cfg)?
+            }
+        }
+        "takeover" => {
+            let _ = blooddesk.desk.start(cfg)?
+            blooddesk.desk.give_to_user(cfg)?
+        }
+        "release" => blooddesk.desk.give_to_agent(cfg)?,
+        "control" => switch_control(cfg)?,
+        "status" => status(parse(rest, ["--json"])?.has("--json"))?,
+        "doctor" => return doctor(),
+        "watch" => blooddesk.watch.run(cfg, parse(rest, ["--auto"])?.has("--auto"))?,
+        "preview" => match blooddesk.herdr.open_preview(cfg) {
+            .Some(pane) => say(pane),
+            .None => {
+                say("not inside Herdr; run `blooddesk watch` in a terminal instead")
+                return 1
+            }
+        },
+        "cursor-preview" => {
+            let out = parse(rest, ["-o="])?.one("-o", "blooddesk-cursor.png")
+            let _ = blooddesk.cursor.ensure(cfg)
+            let data = std.sys.Fs.read(blooddesk.cursor.drawing()) catch { _ => fail blooddesk.sys.die("cannot draw the cursor; is rsvg-convert installed?") }
+            std.sys.Fs.write(out, data) catch { _ => fail blooddesk.sys.die("cannot write $out") }
+            say(out)
+        }
+        "open" | "screenshot" | "click" | "move" | "type" | "key" | "scroll" | "windows" => drive(cfg, name, rest)?,
+        _ => fail blooddesk.sys.die("unknown command '$name'; see `blooddesk help`"),
     }
     0
+}
+
+pub fn switch_control(cfg: blooddesk.config.Settings) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
+    if blooddesk.desk.user_in_control() { blooddesk.desk.give_to_agent(cfg)? } else {
+        let _ = blooddesk.desk.start(cfg)?
+        blooddesk.desk.give_to_user(cfg)?
+    }
+}
+
+/// Input by hand works whoever has control: it is the user's own command.
+fn drive(cfg: blooddesk.config.Settings, name: str, args: Vec<str>) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blooddesk.sys.Fail } {
+    if name == "open" {
+        let l = parse(args, ["--cmd"])?
+        let target = l.word(0, "a URL or command")?
+        let s = blooddesk.desk.start(cfg)?
+        let line = blooddesk.apps.isolate(cfg, if l.has("--cmd") { target } else { blooddesk.apps.url_command(cfg, target)? })
+        blooddesk.apps.launch(s.instance, line)?
+        say(line)
+        return
+    }
+    let c = connect(cfg)?
+    defer c.s.close()
+    match name {
+        "screenshot" => {
+            let out = parse(args, ["-o=", "--output="])?.one("-o", "blooddesk.png")
+            let png: Vec<u8> = []
+            c.picture(mut png)?
+            std.sys.Fs.write(out, png) catch { _ => fail blooddesk.sys.die("cannot write $out") }
+            say(out)
+        }
+        "click" => {
+            let l = parse(args, ["--button=", "--count="])?
+            let button = match l.one("--button", "left") {
+                "left" => blooddesk.computer.LEFT,
+                "right" => blooddesk.computer.RIGHT,
+                "middle" => blooddesk.computer.MIDDLE,
+                _ => fail blooddesk.sys.die("--button must be left, right or middle"),
+            }
+            c.click(l.number(0, "X")?, l.number(1, "Y")?, button, std.num.clamp(number(l.one("--count", "1"))?, 1, 3).to_u64())?
+        }
+        "move" => {
+            let l = parse(args, [])?
+            c.move_to(l.number(0, "X")?, l.number(1, "Y")?)?
+        }
+        "type" => {
+            if args.is_empty() { fail blooddesk.sys.die("the text is missing") }
+            if c.type_text(args[0])? is .Ignored { fail blooddesk.sys.die("nothing on the desktop took the text; is a text field focused?") }
+        }
+        "key" => {
+            if args.is_empty() { fail blooddesk.sys.die("the key is missing, e.g. ctrl+l") }
+            c.press(args[0])?
+        }
+        "scroll" => {
+            let l = parse(args, [])?
+            let n = if l.words.len() > 3 { l.number(3, "N")? } else { 3 }
+            c.scroll(l.number(0, "X")?, l.number(1, "Y")?, l.word(2, "the direction")?, std.num.clamp(n, 1, 30).to_u64())?
+        }
+        _ => {
+            let l = parse(args, ["--x=", "--y=", "--width=", "--height="])?
+            let action = if l.words.is_empty() { "list" } else { l.words[0].clone() }
+            if action == "list" {
+                for w in move blooddesk.hypr.windows(c.instance)? {
+                    say("${if w.recent == 0 { "*" } else { " " }} ${w.id}  ${w.x},${w.y} ${w.width}x${w.height}  ${w.class}: ${w.title}")
+                }
+            } else {
+                let place = blooddesk.apps.Place { x: l.maybe("--x")?, y: l.maybe("--y")?, width: l.maybe("--width")?, height: l.maybe("--height")? }
+                let _ = blooddesk.apps.arrange(c.instance, action, if l.words.len() > 1 { l.words[1].clone() } else { "" }, place, (c.width, c.height))?
+            }
+        }
+    }
+    // Everything must have arrived before the connection closes.
+    c.ready()?
+}
+
+fn status(json: bool) needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { blooddesk.sys.Fail } {
+    let .Some(s) = blooddesk.desk.state() else {
+        say(if json { "{\"running\": false}" } else { "stopped" })
+        return
+    }
+    let size = blooddesk.desk.screen_size(s)?
+    let visible = blooddesk.desk.visible(s)?
+    let who = if blooddesk.desk.user_in_control() { "user" } else { "agent" }
+    if json {
+        say("{\"running\": true, \"pid\": ${s.pid}, \"instance\": ${std.json.encode(s.instance)}, \"socket\": ${std.json.encode(s.socket)}, \"started\": ${s.started}, \"width\": ${size.0}, \"height\": ${size.1}, \"visible\": $visible, \"controller\": \"$who\"}")
+    } else { say("running ${size.0}x${size.1}, ${if visible { "visible" } else { "hidden" }}, $who in control") }
+}
+
+fn doctor() -> u8 needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let bad: u8 = 0
+    for t in [
+        ("Hyprland", "runs the desktop", true),
+        ("setsid", "detaches the desktop from the agent", true),
+        ("dbus-run-session", "keeps the desktop's apps off your session bus", false),
+        ("rsvg-convert", "draws the cursor with the agent's name", false),
+        ("notify-send", "tells you when the agent hands over", false),
+        ("Xwayland", "runs older X11 apps", false),
+    ] {
+        let found = blooddesk.shell.find(t.0).is_some()
+        if !found && t.2 { bad = 1 }
+        say("${if found { "ok     " } else { "MISSING" }} ${t.0}: ${t.1}${if t.2 { "" } else { " (optional)" }}")
+    }
+    let fast = blooddesk.sys.graphics_file(4096)
+    if fast is .Some(g) {
+        let _ = blooddesk.sys.Sys.close(g.0)
+        let _ = blooddesk.sys.Sys.close(g.1)
+    }
+    say("${if fast.is_some() { "ok     " } else { "MISSING" }} /dev/udmabuf: quicker screenshots (optional)")
+    try {
+        blooddesk.hypr.eval(blooddesk.desk.host()?, "return")?
+        say("ok      your Hyprland takes Lua commands")
+    } catch { e => {
+        say("MISSING your Hyprland takes Lua commands: ${e.msg}")
+        bad = 1
+    } }
+    bad
+}
+
+test "options and words are told apart" {
+    let l = parse(["set", "x", "--allow", "a", "b", "--from", "op", "--", "--y"], ["--allow*", "--from="])?
+    assert l.words == ["set", "x", "--y"]
+    assert l.all("--allow") == .Some(["a", "b"]) && l.one("--from", "") == "op" && !l.has("--deny")
+    assert (try parse(["--nope"], [])).is_err() && (try parse(["--from"], ["--from="])).is_err()
 }

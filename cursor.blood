@@ -21,6 +21,9 @@ fn svg(accent: str, label: str) -> str {
     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$width\" height=\"$height\" viewBox=\"0 0 $width $height\"><defs><filter id=\"shadow\" x=\"-30%\" y=\"-30%\" width=\"160%\" height=\"160%\"><feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"0.9\"/><feOffset dy=\"1\" result=\"blur\"/><feComponentTransfer><feFuncA type=\"linear\" slope=\"0.4\"/></feComponentTransfer><feMerge><feMergeNode/><feMergeNode in=\"SourceGraphic\"/></feMerge></filter></defs><path filter=\"url(#shadow)\" d=\"M5.5 3.2 L5.5 24.5 L10.8 19.4 L18.8 19.4 Z\" fill=\"$accent\" stroke=\"#ffffff\" stroke-width=\"2\" stroke-linejoin=\"round\"/>$tag</svg>\n"
 }
 
+/// The picture the theme was made from.
+pub fn drawing() -> str needs { std.sys.Env } { "${blooddesk.config.data_dir()}/icons/$THEME/cursors/.cursor.png" }
+
 /// The folder holding the cursor theme for the current colour, label and size, drawing it first when
 /// they changed. Empty when `rsvg-convert` is missing; the desktop then has a plain cursor.
 pub fn ensure(cfg: blooddesk.config.Settings) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {

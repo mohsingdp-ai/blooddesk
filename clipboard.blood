@@ -46,9 +46,9 @@ pub fn serve(host: str, desk: str) needs { blooddesk.sys.Sys, std.Unsafe, std.sy
     let seen_a: u64 = 0
     let seen_b = b.selection_serial
     while true {
-        let _ = blooddesk.sys.either(a.c.fd, b.c.fd, 1000)
         a.pump(0)?
         b.pump(0)?
+        let news = a.selection_serial != seen_a || b.selection_serial != seen_b
         if a.selection_serial != seen_a {
             seen_a = a.selection_serial
             carry(mut a, mut b)?
@@ -57,6 +57,7 @@ pub fn serve(host: str, desk: str) needs { blooddesk.sys.Sys, std.Unsafe, std.sy
             seen_b = b.selection_serial
             carry(mut b, mut a)?
         }
+        if !news { let _ = blooddesk.sys.either(a.c.fd, b.c.fd, 1000) }
     }
 }
 

@@ -44,6 +44,8 @@ pub extern service Sys {
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
     fn ioctl_create(fd: i32, request: u64, ...arg: UdmabufCreate) -> i32 = "ioctl"
     fn ioctl_sync(fd: i32, request: u64, ...arg: DmabufSync) -> i32 = "ioctl"
+    fn ioctl_tty(fd: i32, request: u64, ...mut arg: blooddesk.watch.Termios) -> i32 = "ioctl"
+    fn ioctl_size(fd: i32, request: u64, ...mut arg: blooddesk.watch.WinSize) -> i32 = "ioctl"
     fn kill(pid: i32, sig: i32) -> i32 = "kill"
     fn signal(sig: i32, handler: u64) -> u64 = "signal"
     fn close(fd: i32) -> i32 = "close"

@@ -210,7 +210,7 @@ fn Server.desktop(mut s: Server, args: std.json.Cursor) -> blooddesk.mcp.Reply n
             let .Some(st) = blooddesk.desk.state() else { return say("The agent desktop is not running.") }
             s.attach()?
             let size = "${s.computer[0].width}x${s.computer[0].height}"
-            let where = if blooddesk.desk.window(st)?.is_some() { "visible on the user's screen" } else { "hidden (still running)" }
+            let where = if blooddesk.desk.visible(st)? { "visible on the user's screen" } else { "hidden (still running)" }
             let who = if blooddesk.desk.user_in_control() { "the USER has control" } else { "you have control" }
             return say("Running, $size, $where, $who.")
         }

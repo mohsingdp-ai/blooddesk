@@ -1,0 +1,319 @@
+/// A live picture of the agent's desktop in a terminal, with buttons to take over, show and stop.
+/// Follows agentdesk's preview (MIT, see LICENSE). It draws a sharp picture where the terminal takes
+/// Kitty graphics or Herdr shows pane graphics, and coloured half blocks elsewhere.
+namespace blooddesk.watch
+
+@repr(C)
+@derive(Copy)
+pub struct Termios { input: u32, output: u32, control: u32, local: u32, line: u8, cc: [u8; 19] }
+
+@repr(C)
+@derive(Copy)
+pub struct WinSize { rows: u16, cols: u16, width: u16, height: u16 }
+
+enum How { Kitty, Herdr, Blocks }
+
+struct Viewer {
+    cfg: blooddesk.config.Settings
+    how: How
+    link: Vec<blooddesk.session.Session>
+    /// The desktop `link` belongs to.
+    instance: str
+    now: blooddesk.frame.Frame
+    drawn: blooddesk.frame.Frame
+    encoder: blooddesk.png.Encoder
+    png: Vec<u8>
+    /// What the status and button lines say, to redraw them only when they change.
+    said: str
+    size: WinSize
+    /// First column, last column and key of each button.
+    buttons: Vec<(u64, u64, u8)>
+    stop_until: u64
+    image: u64
+}
+
+fn put(text: str) needs { blooddesk.sys.Sys } { let _ = blooddesk.sys.write_all(1, text, 5000) }
+
+fn terminal() -> WinSize needs { blooddesk.sys.Sys } {
+    let w = WinSize { rows: 0, cols: 0, width: 0, height: 0 }
+    let _ = blooddesk.sys.Sys.ioctl_size(1, 0x5413, mut w)
+    if w.rows == 0 || w.cols == 0 { WinSize { rows: 24, cols: 80, width: 0, height: 0 } } else { w }
+}
+
+fn pick() -> How needs { blooddesk.sys.Sys, std.sys.Env } {
+    if blooddesk.herdr.pane() is .Some(p) {
+        let info = blooddesk.herdr.request("pane.graphics.info", "{\"pane_id\":${std.json.encode(p)}}") catch { _ => "" }
+        return if info.contains("cell_width_px") { .Herdr } else { .Blocks }
+    }
+    let program = std.text.ascii_lower_str(std.sys.Env.var("TERM_PROGRAM") ?? "")
+    if program == "ghostty" || program == "kitty" || program == "wezterm" || std.sys.Env.var("KITTY_WINDOW_ID").is_some() { .Kitty } else { .Blocks }
+}
+
+/// The largest box of cells with the picture's proportions, for cells of `cw` by `ch`.
+fn fit(sw: u64, sh: u64, cols: u64, rows: u64, cw: f64, ch: f64) -> (u64, u64) {
+    let ratio = sh.to_f64() / sw.to_f64() * cw / ch
+    let r = std.num.max(1, (cols.to_f64() * ratio + 0.5).to_u64())
+    if r <= rows { (cols, r) } else { (std.num.max(1, (rows.to_f64() / ratio + 0.5).to_u64()), rows) }
+}
+
+/// Runs until the user quits; with `auto`, also until the desktop has gone away.
+pub fn run(move cfg: blooddesk.config.Settings, auto: bool) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
+    let saved = Termios { input: 0, output: 0, control: 0, local: 0, line: 0, cc: [0; 19] }
+    if blooddesk.sys.Sys.ioctl_tty(0, 0x5401, mut saved) != 0 { fail blooddesk.sys.die("watch needs a terminal") }
+    let raw = saved
+    // Keys arrive at once, unseen, and Ctrl+C as a key, so the terminal is always put back.
+    raw.local = raw.local & ~0xbu32
+    let _ = blooddesk.sys.Sys.ioctl_tty(0, 0x5402, mut raw)
+    put("\x1b]2;blooddesk preview\x07\x1b[?25l\x1b[2J\x1b[?1000h\x1b[?1006h")
+    let v = Viewer {
+        cfg: move cfg, how: pick(), link: [], instance: "", now: blooddesk.frame.Frame.empty(), drawn: blooddesk.frame.Frame.empty(),
+        encoder: blooddesk.png.Encoder.new(), png: [], said: "", size: terminal(), buttons: [], stop_until: 0, image: 1,
+    }
+    v.follow(auto)
+    v.clear()
+    v.drop_link()
+    put("\x1b[?1000l\x1b[?1006l\x1b[2J\x1b[H\x1b[?25h")
+    let _ = blooddesk.sys.Sys.ioctl_tty(0, 0x5402, mut saved)
+}
+
+fn Viewer.follow(mut v: Viewer, auto: bool) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let seen = false
+    let alive = std.sys.Clock.now()
+    let input: Vec<u8> = Vec.filled(256, 0)
+    while true {
+        let state = blooddesk.desk.state()
+        if state.is_some() {
+            seen = true
+            alive = std.sys.Clock.now()
+        } else if auto && std.sys.Clock.now() - alive > blooddesk.sys.ms(if seen { 3000 } else { 20000 }) { return }
+        v.draw(state)
+        let lately = match state { .Some(s) => blooddesk.desk.idle_seconds(s) < 6.0, .None => false }
+        let sharp = !(v.how is .Blocks)
+        if !blooddesk.sys.readable(0, if lately { if sharp { 60 } else { 200 } } else { 500 }) { continue }
+        let n = blooddesk.sys.Sys.read(0, mut input)
+        if n <= 0 || v.typed(input.view_of()[0..n.to_u64()]) { return }
+    }
+}
+
+fn Viewer.drop_link(mut v: Viewer) needs { blooddesk.sys.Sys } {
+    if !v.link.is_empty() { v.link[0].close() }
+    v.link.clear()
+}
+
+/// Takes a new picture. False while there is none.
+fn Viewer.look(mut v: Viewer, s: blooddesk.desk.State) -> bool needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } {
+    try {
+        if v.instance != s.instance || v.link.is_empty() {
+            v.drop_link()
+            v.link.push(blooddesk.session.Session.open("${blooddesk.hypr.runtime_root()}/${s.socket}")?)
+            v.instance = s.instance.clone()
+        }
+        v.link[0].capture(.None, true, mut v.now)?
+        true
+    } catch { _ => {
+        v.drop_link()
+        false
+    } }
+}
+
+fn Viewer.status(v: Viewer, state: Option<blooddesk.desk.State>, shown: bool) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let label = v.cfg.text("label")
+    let name = if label.is_empty() { "Agent" } else { label }
+    let .Some(s) = state else { return "○ $name's desktop is not running" }
+    if blooddesk.desk.user_in_control() { return "◆ You have control · t: hand back" }
+    let last = blooddesk.desk.last_action()
+    let idle = blooddesk.desk.idle_seconds(s)
+    if idle < 6.0 && !last.is_empty() { return "● $name is working · $last" }
+    "○ $name idle ${if shown { "on screen" } else { "in the background" }}${if last.is_empty() { "" } else { " · last: $last ${blooddesk.admin.ago(idle)}" }}"
+}
+
+/// The buttons as inverted text; remembers their columns for clicks.
+fn Viewer.footer(mut v: Viewer, running: bool, shown: bool) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let items: Vec<(str, u8)> = []
+    if running {
+        items.push((if blooddesk.desk.user_in_control() { "Hand back" } else { "Take over" }, 't'))
+        items.push((if shown { "Hide" } else { "Show" }, 's'))
+        items.push((if std.sys.Clock.now() < v.stop_until { "Stop? click again" } else { "Stop" }, 'x'))
+    }
+    items.push(("Close", 'q'))
+    v.buttons.clear()
+    let out = ""
+    let col: u64 = 1
+    for i in items {
+        let text = " ${i.0} [${std.text.from_scalar(i.1.to_u32())}] "
+        if col + text.len() > v.size.cols.to_u64() { break }
+        v.buttons.push((col, col + text.len() - 1, i.1))
+        out.push("\x1b[7m$text\x1b[0m ")
+        col += text.len() + 1
+    }
+    out
+}
+
+fn Viewer.draw(mut v: Viewer, state: Option<blooddesk.desk.State>) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let size = terminal()
+    let resized = size.rows != v.size.rows || size.cols != v.size.cols
+    if resized {
+        v.size = size
+        v.said = ""
+        v.clear()
+        put("\x1b[2J")
+    }
+    let shown = match state { .Some(s) => blooddesk.desk.visible(s) catch { _ => false }, .None => false }
+    let status = v.status(state, shown)
+    let footer = v.footer(state.is_some(), shown)
+    let got = match state { .Some(s) => v.look(s), .None => false }
+    if "$status$footer" != v.said {
+        v.said = "$status$footer"
+        put("\x1b[1;1H\x1b[2K\x1b[1m${clip(status, size.cols.to_u64())}\x1b[0m\x1b[${size.rows};1H\x1b[2K$footer")
+    }
+    if !got {
+        if v.drawn.width > 0 {
+            v.clear()
+            put("\x1b[2;1H\x1b[0J")
+            v.drawn = blooddesk.frame.Frame.empty()
+            v.said = ""
+        }
+        return
+    }
+    if !resized && v.drawn.width == v.now.width && v.drawn.px == v.now.px { return }
+    v.paint()
+    std.mem.swap(mut v.drawn, mut v.now)
+}
+
+fn clip(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i == n { break }
+        out.push_char(c)
+        i += 1
+    }
+    out
+}
+
+fn Viewer.paint(mut v: Viewer) needs { blooddesk.sys.Sys, std.sys.Env } {
+    let cols = v.size.cols.to_u64()
+    let rows = std.num.max(3, v.size.rows.to_u64()) - 2
+    let known = v.size.width > 0 && v.size.height > 0
+    let cw = if known { v.size.width.to_f64() / v.size.cols.to_f64() } else { 8.0 }
+    let ch = if known { v.size.height.to_f64() / v.size.rows.to_f64() } else { 16.0 }
+    let box = fit(v.now.width, v.now.height, cols, rows, cw, ch)
+    let left = (cols - box.0) / 2
+    if v.how is .Blocks {
+        put(blocks(v.now, box.0, box.1, left))
+        return
+    }
+    v.encoder.encode(v.now, mut v.png)
+    let coded: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(v.png.len(), .Standard), 0)
+    let _ = std.enc.base64_encode_into(v.png, .Standard, mut coded)
+    let data = std.text.from_utf8_lossy(coded)
+    if v.how is .Herdr {
+        let pane = std.json.encode(blooddesk.herdr.pane() ?? "")
+        let _ = blooddesk.herdr.request("pane.graphics.set", "{\"pane_id\":$pane,\"layer_id\":\"blooddesk\",\"format\":\"png\",\"image_width\":${v.now.width},\"image_height\":${v.now.height},\"data_base64\":\"$data\",\"placement\":{\"grid_cols\":${box.0},\"grid_rows\":${box.1},\"viewport_col\":$left,\"viewport_row\":1}}") catch { _ => "" }
+        return
+    }
+    // Two picture numbers take turns, so the old picture stays until the new one is there.
+    let old = v.image
+    v.image = 3 - old
+    let out = "\x1b[2;${left + 1}H"
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(data.len(), at + 4096)
+        let head = if at == 0 { "a=T,f=100,i=${v.image},p=1,c=${box.0},r=${box.1},C=1,q=2," } else { "" }
+        out.push("\x1b_G${head}m=${if end < data.len() { "1" } else { "0" }};")
+        out.push(data[at..end])
+        out.push("\x1b\\")
+        at = end
+    }
+    out.push("\x1b_Ga=d,d=I,i=$old,q=2\x1b\\")
+    put(out)
+}
+
+/// Upper half blocks: two averaged picture cells per character.
+fn blocks(f: blooddesk.frame.Frame, cols: u64, rows: u64, left: u64) -> str {
+    let out = ""
+    for y in 0..rows {
+        out.push("\x1b[${y + 2};${left + 1}H")
+        let last: ((u64, u64, u64), (u64, u64, u64)) = ((999, 0, 0), (0, 0, 0))
+        for x in 0..cols {
+            let pair = (average(f, x, y * 2, cols, rows * 2), average(f, x, y * 2 + 1, cols, rows * 2))
+            if pair != last {
+                out.push("\x1b[38;2;${pair.0.0};${pair.0.1};${pair.0.2}m\x1b[48;2;${pair.1.0};${pair.1.1};${pair.1.2}m")
+                last = pair
+            }
+            out.push("▀")
+        }
+        out.push("\x1b[0m")
+    }
+    out
+}
+
+/// The mean red, green and blue of cell (x, y) when the picture is cut into `cols` by `rows` cells.
+fn average(f: blooddesk.frame.Frame, x: u64, y: u64, cols: u64, rows: u64) -> (u64, u64, u64) {
+    let x0 = x * f.width / cols
+    let x1 = std.num.max(x0 + 1, (x + 1) * f.width / cols)
+    let y0 = y * f.height / rows
+    let y1 = std.num.max(y0 + 1, (y + 1) * f.height / rows)
+    let sum: [u64; 3] = [0, 0, 0]
+    for r in y0..y1 {
+        for c in x0..x1 {
+            let at = (r * f.width + c) * 4
+            for k in 0..3u64 { sum[k] += f.px[at + k].to_u64() }
+        }
+    }
+    let n = (x1 - x0) * (y1 - y0)
+    (sum[2] / n, sum[1] / n, sum[0] / n)
+}
+
+fn Viewer.clear(v: Viewer) needs { blooddesk.sys.Sys, std.sys.Env } {
+    match v.how {
+        .Kitty => put("\x1b_Ga=d,d=A,q=2\x1b\\"),
+        .Herdr => { let _ = blooddesk.herdr.request("pane.graphics.clear", "{\"pane_id\":${std.json.encode(blooddesk.herdr.pane() ?? "")},\"layer_id\":\"blooddesk\"}") catch { _ => "" } }
+        .Blocks => {}
+    }
+}
+
+/// Handles keys and mouse clicks. True to quit.
+fn Viewer.typed(mut v: Viewer, b: [u8]) -> bool needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let i: u64 = 0
+    while i < b.len() {
+        // ESC [ < button ; column ; row M
+        if i + 2 < b.len() && b[i] == 27 && b[i + 1] == '[' && b[i + 2] == '<' {
+            let n: Vec<u64> = [0, 0, 0]
+            let k: u64 = 0
+            i += 3
+            while i < b.len() && (b[i] == ';' || (b[i] >= '0' && b[i] <= '9')) {
+                if b[i] == ';' { k += 1 } else if k < 3 { n[k] = n[k] * 10 + (b[i] - '0').to_u64() }
+                i += 1
+            }
+            if i < b.len() && b[i] == 'M' && n[0] == 0 {
+                let key: u8 = 0
+                if n[2] == v.size.rows.to_u64() { for x in v.buttons { if n[1] >= x.0 && n[1] <= x.1 { key = x.2 } } }
+                else if n[2] > 1 { key = 's' }
+                if v.key(key) { return true }
+            }
+        } else if v.key(b[i]) { return true }
+        i += 1
+    }
+    false
+}
+
+fn Viewer.key(mut v: Viewer, key: u8) -> bool needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t = std.sys.Clock.now()
+    match key {
+        'q' | 'Q' | 3 => return true,
+        's' | 'S' => blooddesk.cli.toggle_window(v.cfg) catch { _ => {} },
+        't' | 'T' => blooddesk.cli.switch_control(v.cfg) catch { _ => {} },
+        'x' | 'X' => {
+            if t < v.stop_until { let _ = blooddesk.desk.stop() } else { v.stop_until = t + blooddesk.sys.ms(3000) }
+        }
+        _ => {}
+    }
+    v.said = ""
+    false
+}
+
+test "the preview keeps the picture's proportions" {
+    assert fit(1280, 800, 100, 100, 8.0, 16.0) == (100, 31)
+    assert fit(1280, 800, 100, 20, 8.0, 16.0) == (64, 20)
+}

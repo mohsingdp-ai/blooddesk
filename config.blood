@@ -81,6 +81,10 @@ pub fn Settings.text(s: Settings, key: str) -> str {
     match s.values.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
 }
 
+pub fn Settings.value(s: Settings, key: str) -> std.json.Value {
+    match s.values.get_view(key) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+}
+
 pub fn Settings.list(s: Settings, key: str) -> Vec<str> {
     match s.values.get_view(key) { .Some(v) => strings(v), .None => [] }
 }

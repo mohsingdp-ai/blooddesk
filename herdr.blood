@@ -1,4 +1,62 @@
-/// Docks the live preview next to the agent's chat when it runs inside Herdr.
+/// The live preview next to the agent's chat when it runs inside Herdr. Follows agentdesk (MIT, see
+/// LICENSE).
 namespace blooddesk.herdr
 
-pub fn open_preview(cfg: blooddesk.config.Settings) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } { .None }
+/// The Herdr pane this process runs in, if any.
+pub fn pane() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HERDR_ENV") != .Some("1") { return .None }
+    std.sys.Env.var_non_empty("HERDR_PANE_ID")
+}
+
+fn ask(args: Vec<str>) -> str needs { std.sys.Process } fails { blooddesk.sys.Fail } {
+    let argv: Vec<str> = ["herdr"]
+    for a in args { argv.push(a.clone()) }
+    let r = blooddesk.shell.run(argv, 10)
+    if !r.ok { fail blooddesk.sys.die("Herdr refused ${args[0]} ${args[1]}") }
+    r.text
+}
+
+/// Splits the caller's pane and runs the preview there. Returns the pane's id, also when the
+/// preview is already open. `.None` outside Herdr.
+pub fn open_preview(cfg: blooddesk.config.Settings) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(caller) = pane() else { return .None }
+    let record = "${blooddesk.config.runtime_dir()}/preview-pane"
+    let open = (std.sys.Fs.read_text(record) catch { _ => "" }).trim()
+    if !open.is_empty() && (try ask(["pane", "get", open.clone()])).is_ok() { return .Some(open) }
+    try {
+        let me = std.sys.Fs.read_link("/proc/self/exe")?
+        let split = cfg.text("preview_split")
+        if split == "auto" { split = shape(ask(["pane", "layout", "--pane", caller.clone()])?, caller)? }
+        let made = ask(["pane", "split", "--pane", caller.clone(), "--direction", split, "--ratio", cfg.value("preview_ratio").encode(), "--no-focus", "--cwd", blooddesk.config.home()])?
+        let id = std.json.Cursor.new(made).field("result")?.field("pane")?.str_or("pane_id", "")?
+        let _ = ask(["pane", "run", id.clone(), "exec ${blooddesk.shell.quote(me)} watch --auto"])?
+        std.sys.Fs.write(record, std.bytes.of_str(id))?
+        .Some(id)
+    } catch { _ => .None }
+}
+
+/// Cells are about twice as tall as wide, so only a very wide pane is split sideways.
+fn shape(layout: str, caller: str) -> str fails { std.json.Bad } {
+    let panes = std.json.Cursor.new(layout).field("result")?.field("layout")?.field("panes")?
+    while panes.next_elem()? is .Some(p) {
+        if p.str_or("pane_id", "")? != caller { continue }
+        let r = p.field("rect")?
+        return if r.f64_or("width", 0.0)? > 2.6 * r.f64_or("height", 1.0)? { "right" } else { "down" }
+    }
+    "down"
+}
+
+/// One request to Herdr's own socket, for pane graphics.
+pub fn request(method: str, params: str) -> str needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    let fd = blooddesk.sys.dial(std.sys.Env.var("HERDR_SOCKET_PATH") ?? "")?
+    defer { let _ = blooddesk.sys.Sys.close(fd) }
+    if !blooddesk.sys.write_all(fd, "{\"id\":\"blooddesk\",\"method\":\"$method\",\"params\":$params}\n", 5000) { fail blooddesk.sys.die("Herdr does not answer") }
+    let out: Vec<u8> = []
+    let chunk: Vec<u8> = Vec.filled(4096, 0)
+    while (out.is_empty() || out[out.len() - 1] != '\n') && blooddesk.sys.readable(fd, 5000) {
+        let n = blooddesk.sys.Sys.read(fd, mut chunk)
+        if n <= 0 { break }
+        out.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+    std.text.from_utf8_lossy(out)
+}

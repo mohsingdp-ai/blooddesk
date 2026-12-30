@@ -1,0 +1,13 @@
+#!/bin/sh
+# Builds bin/blooddesk. With --install, also copies it to ~/.local/bin.
+set -e
+cd "$(dirname "$0")/.."
+PATH=$HOME/.blood/bin:$PATH
+mkdir -p bin
+BLOOD_CC=$PWD/tools/clang blood build blooddesk.main -o bin/blooddesk
+if [ "$1" = --install ]; then
+    mkdir -p "$HOME/.local/bin"
+    # Replaced in one step, so running agents keep the version they started with.
+    cp bin/blooddesk "$HOME/.local/bin/.blooddesk.new"
+    mv "$HOME/.local/bin/.blooddesk.new" "$HOME/.local/bin/blooddesk"
+fi

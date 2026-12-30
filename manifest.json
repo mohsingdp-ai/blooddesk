@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "mohsin.blooddesk",
+  "name": "Agent Desktop",
+  "version": "0.1.0",
+  "author": "Mohsin",
+  "description": "Show or hide the AI agent's desktop, take it over, or stop it",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "omarchy/BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Agent Desktop",
+    "description": "Show or hide the AI agent's desktop, take it over, or stop it",
+    "category": "Info",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

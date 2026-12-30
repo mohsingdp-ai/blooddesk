@@ -1,0 +1,282 @@
+/// `blooddesk config`, `role` and `agents`: settings, roles, and which agent has which role. The
+/// commands follow agentdesk (MIT, see LICENSE).
+namespace blooddesk.admin
+
+fn shown(v: std.json.Value) -> str {
+    let t = v.as_str() ?? v.encode()
+    if t.is_empty() { "\"\"" } else { t }
+}
+
+fn text(t: str) -> std.json.Value { std.json.Value.Str(t.clone()) }
+
+fn texts(list: Vec<str>) -> std.json.Value {
+    let parts: Vec<str> = []
+    for t in list { parts.push(std.json.encode(t.clone())) }
+    std.json.Value.parse("[${std.text.join(parts, ",")}]") catch { _ => std.json.Value.Null }
+}
+
+pub fn run(name: str, args: Vec<str>) -> u8 needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blooddesk.sys.Fail } {
+    match name {
+        "config" => config(args)?,
+        "role" => role(args)?,
+        _ => agents()?,
+    }
+    0
+}
+
+fn config(args: Vec<str>) needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blooddesk.sys.Fail } {
+    let l = blooddesk.cli.parse(args, ["--json"])?
+    let path = blooddesk.config.config_path()
+    match if l.words.is_empty() { "show" } else { l.words[0].clone() } {
+        "path" => blooddesk.cli.say(path),
+        "show" => {
+            let cfg = blooddesk.config.load()?
+            let lines: Vec<str> = []
+            for o in blooddesk.config.options() {
+                let v = cfg.value(o.key)
+                if l.has("--json") {
+                    lines.push("  ${std.json.encode(o.key)}: ${v.encode()}")
+                    continue
+                }
+                let from = cfg.sources.get(o.key) ?? "default"
+                lines.push("${o.key}  ${shown(v)}${if from == "default" { "" } else { "   ($from)" }}")
+            }
+            blooddesk.cli.say(if l.has("--json") { "{\n${std.text.join(lines, ",\n")}\n}" } else { std.text.join(lines, "\n") })
+        }
+        "keys" => {
+            for o in blooddesk.config.options() {
+                let pick = if o.choices.is_empty() { "" } else { " [${std.text.join(o.choices, "|")}]" }
+                blooddesk.cli.say("${o.key} = ${o.default}$pick${if o.restart { "  (needs restart)" } else { "" }}\n    ${o.help}")
+            }
+        }
+        "get" => {
+            let o = blooddesk.config.option(l.word(1, "the setting")?)?
+            blooddesk.cli.say(shown(blooddesk.config.load()?.value(o.key)))
+        }
+        "set" => {
+            let o = blooddesk.config.option(l.word(1, "the setting")?)?
+            let _ = l.word(2, "the value")?
+            let given = l.words.slice(2, l.words.len())
+            let raw = if o.default.starts_with("[") && given.len() > 1 { texts(given) } else { text(std.text.join(given, " ")) }
+            let v = blooddesk.config.check(o, raw)?
+            blooddesk.config.write_file(blooddesk.config.with(blooddesk.config.read_file()?, o.key, .Some(v.clone())))?
+            blooddesk.cli.say("${o.key} = ${shown(v)}")
+            after_change(o)
+        }
+        "unset" => {
+            let o = blooddesk.config.option(l.word(1, "the setting")?)?
+            blooddesk.config.write_file(blooddesk.config.with(blooddesk.config.read_file()?, o.key, .None))?
+            blooddesk.cli.say("${o.key} = ${o.default} (default)")
+            after_change(o)
+        }
+        "check" => check(path)?,
+        "edit" => {
+            if !(std.sys.Fs.exists(path) ?? false) { blooddesk.config.write_file(std.json.object().finish())? }
+            let editor = std.sys.Env.var_non_empty("VISUAL") ?? (std.sys.Env.var_non_empty("EDITOR") ?? "")
+            if editor.is_empty() { for e in ["nvim", "vim", "nano", "vi"] { if editor.is_empty() && blooddesk.shell.find(e).is_some() { editor = e.clone() } } }
+            if editor.is_empty() { fail blooddesk.sys.die("no editor found; set EDITOR or edit $path by hand") }
+            if !blooddesk.shell.interactive("$editor ${blooddesk.shell.quote(path)}") { fail blooddesk.sys.die("the editor failed") }
+            check(path)?
+        }
+        _ => fail blooddesk.sys.die("unknown: config ${l.words[0]}; see `blooddesk help`"),
+    }
+}
+
+fn check(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { blooddesk.sys.Fail } {
+    if blooddesk.config.read_file()? is .Object { keys, .. } {
+        for i in 0..keys.len() { if (try blooddesk.config.option(keys[i])).is_err() { blooddesk.cli.say("warning: unknown setting '${keys[i]}' is ignored") } }
+    }
+    let _ = blooddesk.config.load()?
+    blooddesk.cli.say(if std.sys.Fs.exists(path) ?? false { "ok: $path" } else { "ok: no config file, all defaults" })
+}
+
+fn after_change(o: blooddesk.config.Option_) needs { std.sys.Env, std.sys.Stdio } {
+    if o.restart { blooddesk.cli.say("applies after `blooddesk restart`") }
+    let name = blooddesk.config.env_name(o.key)
+    if std.sys.Env.var(name).is_some() { blooddesk.cli.say("note: $name is set and overrides the file") }
+}
+
+// --- roles ---
+
+/// The names of the agents whose entry in `agents` gives them this role.
+fn users(cfg: blooddesk.config.Settings, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if cfg.value("agents") is .Object { keys, values } {
+        for i in 0..keys.len() { if values[i].as_str() == .Some(name.clone()) { out.push(keys[i].clone()) } }
+    }
+    out
+}
+
+fn permissions(patterns: Vec<str>) fails { blooddesk.sys.Fail } {
+    for p in patterns {
+        if blooddesk.roles.expand([p.clone()]).is_empty() { fail blooddesk.sys.die("'$p' matches no permission; see `blooddesk role permissions`") }
+    }
+}
+
+fn member(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(x) => x.to_owned(), .None => std.json.object().finish() }
+}
+
+fn list_of(v: std.json.Value, key: str) -> Vec<str> {
+    match v.get_view(key) { .Some(x) => blooddesk.config.strings(x), .None => [] }
+}
+
+/// Stores one entry of a table setting, dropping the table when it becomes empty.
+fn store(table: str, name: str, to: Option<std.json.Value>) needs { std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let file = blooddesk.config.read_file()?
+    let next = blooddesk.config.with(member(file, table), name, to)
+    blooddesk.config.write_file(blooddesk.config.with(file, table, if next.len() == 0 { .None } else { .Some(next) }))?
+}
+
+fn existing(cfg: blooddesk.config.Settings, name: str) -> std.json.Value fails { blooddesk.sys.Fail } {
+    blooddesk.roles.spec(cfg, name) ?? fail blooddesk.sys.die("no role '$name'; see `blooddesk role list`")
+}
+
+fn role(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { blooddesk.sys.Fail } {
+    let l = blooddesk.cli.parse(args, ["--from=", "--description=", "--allow*", "--deny*", "--urls*", "--any-url", "--commands*", "--any-command"])?
+    let cfg = blooddesk.config.load()?
+    let action = if l.words.is_empty() { "list" } else { l.words[0].clone() }
+    match action {
+        "permissions" => for p in blooddesk.roles.PERMISSIONS { blooddesk.cli.say("${p.0}: ${p.1}") },
+        "list" => {
+            for n in blooddesk.roles.names(cfg) {
+                let r = blooddesk.roles.read(n, existing(cfg, n)?)
+                let own = member(cfg.value("roles"), n).len() > 0
+                let kind = if blooddesk.roles.builtin(n).is_none() { "custom" } else if own { "built-in, customized" } else { "built-in" }
+                blooddesk.cli.say("$n  ${if r.description.is_empty() { "-" } else { r.description }} ($kind)\n    ${r.summary()}")
+            }
+            blooddesk.cli.say("\ndefault role: ${cfg.text("default_role")}")
+            if cfg.value("agents") is .Object { keys, values } {
+                for i in 0..keys.len() { blooddesk.cli.say("agent ${keys[i]} -> ${values[i].as_str() ?? ""}") }
+            }
+        }
+        "show" => {
+            let name = l.word(1, "the role")?
+            let r = blooddesk.roles.read(name, existing(cfg, name)?)
+            blooddesk.cli.say("$name: ${if r.description.is_empty() { "-" } else { r.description }}")
+            for p in blooddesk.roles.PERMISSIONS { blooddesk.cli.say("  ${if r.allows(p.0) { "yes" } else { " no" }}  ${p.0}: ${p.1}") }
+            blooddesk.cli.say("  URLs: ${limit(r.urls)}\n  commands: ${limit(r.commands)}")
+            let who = users(cfg, name)
+            if cfg.text("default_role") == name { who.push("every agent without an assignment") }
+            blooddesk.cli.say("  used by: ${if who.is_empty() { "nobody" } else { std.text.join(who, ", ") }}")
+        }
+        "set" => {
+            let name = l.word(1, "the role")?
+            if !blooddesk.roles.valid_name(name) { fail blooddesk.sys.die("role names may only use a-z, 0-9, - and _") }
+            let known = blooddesk.roles.spec(cfg, name)
+            if known.is_some() && l.has("--from") { fail blooddesk.sys.die("role '$name' exists; --from only applies when creating one") }
+            let base = l.one("--from", "")
+            let v = match known {
+                .Some(x) => x.clone(),
+                .None => if base.is_empty() { blooddesk.config.with(std.json.object().finish(), "allow", .Some(texts([]))) } else { existing(cfg, base)? },
+            }
+            if l.has("--description") { v = blooddesk.config.with(v, "description", .Some(text(l.one("--description", "")))) }
+            for o in ["allow", "deny", "urls", "commands"] {
+                if l.all("--$o") is .Some(given) {
+                    if o == "allow" || o == "deny" { permissions(given)? }
+                    v = blooddesk.config.with(v, o, .Some(texts(given)))
+                }
+            }
+            if l.has("--any-url") { v = blooddesk.config.with(v, "urls", .None) }
+            if l.has("--any-command") { v = blooddesk.config.with(v, "commands", .None) }
+            save(name, v)?
+        }
+        "allow" | "deny" => {
+            let name = l.word(1, "the role")?
+            let _ = l.word(2, "a permission")?
+            let given = l.words.slice(2, l.words.len())
+            permissions(given)?
+            save(name, changed(existing(cfg, name)?, given, action == "allow"))?
+        }
+        "remove" => {
+            let name = l.word(1, "the role")?
+            let own = member(blooddesk.config.read_file()?, "roles").get_view(name).is_some()
+            let standard = blooddesk.roles.builtin(name).is_some()
+            if !own { fail blooddesk.sys.die(if standard { "built-in role '$name' cannot be removed" } else { "no custom role '$name'" }) }
+            let who = users(cfg, name)
+            if cfg.text("default_role") == name { who.push("default_role") }
+            if !standard && !who.is_empty() { fail blooddesk.sys.die("role '$name' is still used by ${std.text.join(who, ", ")}") }
+            store("roles", name, .None)?
+            blooddesk.cli.say(if standard { "$name: reset to built-in" } else { "removed $name" })
+        }
+        "assign" => {
+            let agent = l.word(1, "the agent")?
+            let name = l.word(2, "the role")?
+            let _ = existing(cfg, name)?
+            store("agents", agent, .Some(text(name)))?
+            blooddesk.cli.say("agent $agent -> $name")
+        }
+        "unassign" => {
+            let agent = l.word(1, "the agent")?
+            if member(blooddesk.config.read_file()?, "agents").get_view(agent).is_none() { fail blooddesk.sys.die("agent '$agent' has no assignment") }
+            store("agents", agent, .None)?
+            blooddesk.cli.say("agent $agent -> ${cfg.text("default_role")} (default)")
+        }
+        "default" => {
+            let name = l.word(1, "the role")?
+            let _ = existing(cfg, name)?
+            blooddesk.config.write_file(blooddesk.config.with(blooddesk.config.read_file()?, "default_role", .Some(text(name))))?
+            blooddesk.cli.say("default role: $name")
+        }
+        _ => fail blooddesk.sys.die("unknown: role $action; see `blooddesk help`"),
+    }
+}
+
+fn limit(l: Option<Vec<str>>) -> str {
+    match l { .None => "any", .Some(v) => if v.is_empty() { "none" } else { std.text.join(v, ", ") } }
+}
+
+fn save(name: str, v: std.json.Value) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { blooddesk.sys.Fail } {
+    store("roles", name, .Some(v.clone()))?
+    blooddesk.cli.say("$name: ${blooddesk.roles.read(name, v).summary()}")
+}
+
+/// The role with permissions granted or taken away. A denial wins over a grant, so granting also
+/// lifts denials.
+fn changed(v: std.json.Value, given: Vec<str>, grant: bool) -> std.json.Value {
+    let wanted = blooddesk.roles.expand(given)
+    let allow = list_of(v, "allow")
+    let deny = blooddesk.roles.expand(list_of(v, "deny"))
+    if grant {
+        let has = blooddesk.roles.expand(allow)
+        for p in wanted { if !has.contains(p) { allow.push(p.clone()) } }
+        let left: Vec<str> = []
+        for p in deny { if !wanted.contains(p) { left.push(p.clone()) } }
+        deny = move left
+    } else {
+        for p in wanted { if !deny.contains(p) { deny.push(p.clone()) } }
+    }
+    let out = blooddesk.config.with(v, "allow", .Some(texts(allow)))
+    blooddesk.config.with(out, "deny", if deny.is_empty() { .None } else { .Some(texts(deny)) })
+}
+
+test "granting lifts a denial and denying wins over a grant" {
+    let v = blooddesk.roles.builtin("operator") ?? std.json.Value.Null
+    let open = blooddesk.roles.read("x", changed(v, ["open.command"], true))
+    assert open.allows("open.command") && open.allows("mouse")
+    let shut = blooddesk.roles.read("x", changed(v, ["desktop.*"], false))
+    assert !shut.allows("desktop.stop") && !shut.allows("open.command") && shut.allows("mouse")
+}
+
+// --- agents ---
+
+pub fn ago(seconds: f64) -> str {
+    let s = seconds.to_i64()
+    if s >= 86400 { "${s / 86400}d ago" } else if s >= 3600 { "${s / 3600}h ago" } else if s >= 60 { "${s / 60}m ago" } else { "just now" }
+}
+
+fn agents() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { blooddesk.sys.Fail } {
+    let cfg = blooddesk.config.load()?
+    let seen = std.json.Value.parse(std.sys.Fs.read_text("${blooddesk.config.data_dir()}/agents.json") catch { _ => "{}" }) catch { _ => std.json.object().finish() }
+    if seen.len() == 0 { blooddesk.cli.say("no agent has connected yet") }
+    if seen is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let client = if keys[i] == "(unnamed)" { "" } else { keys[i].clone() }
+            let own = blooddesk.roles.assigned(cfg, client)
+            let at = match values[i].get_view("last_seen") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+            let version = match values[i].get_view("version") { .Some(v) => v.as_str() ?? "", .None => "" }
+            blooddesk.cli.say("${keys[i]}  ${if version.is_empty() { "-" } else { version }}  ${ago(blooddesk.desk.wall() - at)}  role ${own ?? cfg.text("default_role")} (${if own.is_some() { "assigned" } else { "default" }})")
+        }
+    }
+    blooddesk.cli.say("\nAssign one with `blooddesk role assign NAME ROLE`. A `blooddesk mcp --role` argument overrides this.")
+}
