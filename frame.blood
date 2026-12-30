@@ -46,43 +46,106 @@ fn gap(a: u8, b: u8) -> u64 { if a > b { (a - b).to_u64() } else { (b - a).to_u6
 /// Nothing, or only a text caret that blinked.
 pub fn Change.trivial(c: Change) -> bool { c.count == 0 || (c.x1 - c.x0 <= 3 && c.y1 - c.y0 <= 48) }
 
-/// Whether everything that changed sits in one small area around (x, y), as a hovered or pressed
-/// button does. Changes with a clear gap between them are separate areas.
-pub fn only_around(a: Frame, b: Frame, x: i64, y: i64) -> bool {
-    let c = compare(a, b)
-    if c.x1 - c.x0 > 400 || c.y1 - c.y0 > 120 { return false }
-    if x + 8 < c.x0.to_i64() || x > c.x1.to_i64() + 8 || y + 8 < c.y0.to_i64() || y > c.y1.to_i64() + 8 { return false }
-    let wide: Vec<bool> = Vec.filled(c.x1 - c.x0, false)
-    let high: Vec<bool> = Vec.filled(c.y1 - c.y0, false)
-    for r in c.y0..c.y1 {
-        for i in c.x0..c.x1 {
-            let at = (r * a.width + i) * 4
-            if a.px[at] != b.px[at] || a.px[at + 1] != b.px[at + 1] || a.px[at + 2] != b.px[at + 2] {
-                wide[i - c.x0] = true
-                high[r - c.y0] = true
-            }
+/// A changed area as (left, top, right, bottom).
+@derive(Copy, Eq, Show)
+pub struct Area { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+const CELL: u64 = 16
+
+/// The separate areas in which some colour changed by more than `least`. Changes closer than a cell
+/// or two belong together. A blinking caret does not count.
+pub fn areas(a: Frame, b: Frame, least: u64) -> Vec<Area> {
+    if a.width != b.width || a.height != b.height { return [Area { x0: 0, y0: 0, x1: b.width, y1: b.height }] }
+    let cols = a.width / CELL + 1
+    let rows = a.height / CELL + 1
+    let boxes: Vec<Area> = Vec.filled(cols * rows, Area { x0: 0, y0: 0, x1: 0, y1: 0 })
+    let p: [u8] = a.px
+    let q: [u8] = b.px
+    let row = a.width * 4
+    for y in 0..a.height {
+        if p[y * row..(y + 1) * row] == q[y * row..(y + 1) * row] { continue }
+        for x in 0..a.width {
+            let at = y * row + x * 4
+            if gap(p[at], q[at]) <= least && gap(p[at + 1], q[at + 1]) <= least && gap(p[at + 2], q[at + 2]) <= least { continue }
+            let cell = y / CELL * cols + x / CELL
+            boxes[cell] = join(boxes[cell], Area { x0: x, y0: y, x1: x + 1, y1: y + 1 })
         }
     }
-    !gapped(wide) && !gapped(high)
-}
-
-/// Whether more than 16 unset values lie between two set ones.
-fn gapped(v: [bool]) -> bool {
-    let run: u64 = 0
-    for set in v {
-        if set && run > 16 { return true }
-        run = if set { 0 } else { run + 1 }
+    let out: Vec<Area> = []
+    let todo: Vec<u64> = []
+    for first in 0..boxes.len() {
+        if boxes[first].x1 == 0 { continue }
+        let whole = Area { x0: 0, y0: 0, x1: 0, y1: 0 }
+        todo.push(first)
+        while !todo.is_empty() {
+            let cell = todo.pop() ?? 0
+            if boxes[cell].x1 == 0 { continue }
+            whole = join(whole, boxes[cell])
+            boxes[cell].x1 = 0
+            let cx = cell % cols
+            let cy = cell / cols
+            for ny in (if cy > 0 { cy - 1 } else { 0 })..std.num.min(rows, cy + 2) {
+                for nx in (if cx > 0 { cx - 1 } else { 0 })..std.num.min(cols, cx + 2) { todo.push(ny * cols + nx) }
+            }
+        }
+        if whole.x1 - whole.x0 > 3 || whole.y1 - whole.y0 > 48 { out.push(whole) }
     }
-    false
+    out
 }
 
-test "a pressed button is one area, a label that changes beside it is not" {
-    let button: Vec<(u64, u64, u8)> = []
-    for x in 5..40u64 { button.push((x, 5, 90)) }
-    assert only_around(dotted([]), dotted(button), 20, 10)
-    assert !only_around(dotted([]), dotted(button), 80, 10)
-    button.push((70, 8, 90))
-    assert !only_around(dotted([]), dotted(button), 20, 10)
+fn join(a: Area, b: Area) -> Area {
+    if a.x1 == 0 { return b }
+    Area { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+/// Whether this can be a single control at `spot` that got pressed, or gained or lost the focus.
+pub fn Area.control_at(a: Area, spot: (i64, i64), width: u64) -> bool {
+    a.x1 - a.x0 <= width * 3 / 4 && a.y1 - a.y0 <= 120
+        && spot.0 + 8 >= a.x0.to_i64() && spot.0 <= a.x1.to_i64() + 8 && spot.1 + 8 >= a.y0.to_i64() && spot.1 <= a.y1.to_i64() + 8
+}
+
+/// Whether only the rim of `r` changed, and at most a caret inside it: a control that gained or lost
+/// the focus.
+pub fn rim(a: Frame, b: Frame, r: Area, least: u64) -> bool {
+    if r.x1 - r.x0 < 40 || r.y1 - r.y0 < 24 { return false }
+    let first = std.u64.MAX
+    let last: u64 = 0
+    for y in r.y0 + 8..r.y1 - 8 {
+        for x in r.x0 + 8..r.x1 - 8 {
+            let at = (y * a.width + x) * 4
+            if gap(a.px[at], b.px[at]) <= least && gap(a.px[at + 1], b.px[at + 1]) <= least && gap(a.px[at + 2], b.px[at + 2]) <= least { continue }
+            first = std.num.min(first, x)
+            last = std.num.max(last, x)
+        }
+    }
+    first > last || last - first < 3
+}
+
+test "a focus ring is a rim, with or without a caret, and a filled box is not" {
+    let ring: Vec<(u64, u64, u8)> = []
+    for x in 10..90u64 { for y in [10u64, 11, 40, 41] { ring.push((x, y, 90)) } }
+    let r = Area { x0: 10, y0: 10, x1: 90, y1: 42 }
+    for y in 18..34u64 { ring.push((20, y, 200)) }
+    assert rim(dotted([]), dotted(ring), r, 16)
+    ring.push((50, 25, 200))
+    assert !rim(dotted([]), dotted(ring), r, 16)
+}
+
+test "separate changes are separate areas, and a caret is none" {
+    let points: Vec<(u64, u64, u8)> = []
+    for x in 5..40u64 { points.push((x, 5, 90)) }
+    for y in 1..15u64 { points.push((90, y, 200)) }
+    assert areas(dotted([]), dotted(points), 16) == [Area { x0: 5, y0: 5, x1: 40, y1: 6 }]
+    points.push((80, 55, 90))
+    points.push((85, 55, 90))
+    points.push((3, 50, 20))
+    assert areas(dotted([]), dotted(points), 16) == [Area { x0: 5, y0: 5, x1: 40, y1: 6 }, Area { x0: 80, y0: 55, x1: 86, y1: 56 }]
+}
+
+test "a ring around the click is the control, a panel is not" {
+    let ring = Area { x0: 10, y0: 10, x1: 200, y1: 44 }
+    assert ring.control_at((100, 27), 1280) && !ring.control_at((300, 27), 1280)
+    assert !(Area { x0: 0, y0: 0, x1: 400, y1: 300 }).control_at((100, 27), 1280)
 }
 
 fn dotted(points: [(u64, u64, u8)]) -> Frame {

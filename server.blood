@@ -160,7 +160,7 @@ fn launched(mut c: blooddesk.computer.Computer, command: str, limit: u64, page: 
     if appeared {
         let ms = (std.sys.Clock.now() - sent) / 1000000
         // Windows appear before their content; pages load in several steps.
-        let o = c.rest(std.sys.Clock.now(), .None, if page { 500 } else { 80 })?
+        let o = c.settle(std.sys.Clock.now(), .None, if page { 500 } else { 80 })?
         reply.text.push(". Its window appeared after $ms ms.${if o.moving { " It is still drawing." } else { "" }}")
     } else {
         c.look()?
@@ -195,7 +195,7 @@ fn arranged(mut c: blooddesk.computer.Computer, action: str, args: std.json.Curs
     let sent = std.sys.Clock.now()
     let place = blooddesk.apps.Place { x: whole(args, "x"), y: whole(args, "y"), width: whole(args, "width"), height: whole(args, "height") }
     let w = blooddesk.apps.arrange(c.instance, action, args.str_or("window", "") catch { _ => "" }, place, (c.width, c.height))?
-    let o = c.settle(sent, .None)?
+    let o = c.settle(sent, .None, 0)?
     let reply = say("$action: ${if w.title.is_empty() { w.class } else { w.title }}.${o.text()}")
     c.picture(mut reply.png)?
     reply.has_png = true

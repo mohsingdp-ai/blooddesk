@@ -18,6 +18,11 @@ pub struct Window {
     recent: i64
 }
 
+/// Whether the box from (x0, y0) to (x1, y1) overlaps the window.
+pub fn Window.touches(w: Window, x0: i64, y0: i64, x1: i64, y1: i64) -> bool {
+    x0 < w.x + w.width && x1 > w.x && y0 < w.y + w.height && y1 > w.y
+}
+
 pub fn runtime_root() -> str needs { std.sys.Env } {
     std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
 }

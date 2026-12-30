@@ -17,7 +17,7 @@ import sys, os; from pathlib import Path
 sys.path.insert(0, {str(AGENTDESK)!r})
 from agentdesk import config
 r = Path(os.environ['XDG_RUNTIME_DIR']) / 'agentdesk-bench'; r.mkdir(exist_ok=True, mode=0o700)
-d = Path({str(HERE)!r}) / '.data'; d.mkdir(exist_ok=True)
+d = Path({tempfile.gettempdir()!r}) / 'agentdesk-bench-data'; d.mkdir(exist_ok=True)
 config.runtime_dir = lambda: r
 config.data_dir = lambda: d
 from agentdesk import mcp; mcp.serve()
@@ -140,4 +140,4 @@ def main():
         if s != 'old_fast': t.call('desktop', action='stop')
     for t in tools.values(): t.close()
 
-main()
+if __name__ == "__main__": main()

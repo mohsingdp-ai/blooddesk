@@ -111,6 +111,17 @@ fn act(mut c: blooddesk.computer.Computer, a: Args) -> (str, Option<(i64, i64)>)
     }
 }
 
+/// How long the screen must rest before the picture. Return often opens something that is drawn in
+/// steps. Keys and the wheel may scroll in an animation, and browsers show text a few frames late.
+fn calm(a: Args) -> u64 {
+    match a.action {
+        "key" if a.text.ends_with("Return") || a.text.ends_with("Enter") => 100,
+        "type" if a.text.ends_with("\n") => 100,
+        "key" | "type" | "scroll" => 40,
+        _ => 0,
+    }
+}
+
 /// Runs steps in order, waiting for the application between them, and pictures the end result.
 pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, picture: bool) -> Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
     let reply = Reply { text: "", png: [], has_png: false }
@@ -163,16 +174,19 @@ pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, picture: bool) 
                     fail blooddesk.sys.die("step ${i + 1} of ${steps.len()} (${a.action}) failed, later steps were not run: ${e.msg}")
                 } }
                 reply.text.push(done.0)
+                // A click into a text field only places the caret; nothing else will follow.
                 spot = done.1
+                if spot is .Some(p) { if compare && i + 1 == steps.len() && c.over_text(p) { spot = .None } }
                 if i + 1 < steps.len() || !picture { c.ready()? }
             }
         }
     }
     if picture && !reply.has_png {
-        if compare { reply.text.push(c.settle(sent, spot)?.text()) } else { c.look()? }
+        if compare { reply.text.push(c.settle(sent, spot, calm(last))?.text()) } else { c.look()? }
         c.picture(mut reply.png)?
         reply.has_png = true
     }
+    if steps[steps.len() - 1].at is .Some(p) { c.clicked = p }
     if stale { reply.text.push(" Note: the screen had changed again after your previous picture, before this action.") }
     reply
 }

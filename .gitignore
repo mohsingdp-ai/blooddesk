@@ -6,5 +6,5 @@
 *.exp
 *.o
 *.obj
-/bench/compare/.data/
 /bin/
+__pycache__/
