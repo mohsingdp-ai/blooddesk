@@ -20,6 +20,8 @@ install -Dm755 blooddesk-0.0.1/bin/blooddesk ~/.local/bin/blooddesk
 blooddesk doctor
 ```
 
+Version 0.0.2, which this document describes, has no package yet. Build it as follows.
+
 ## Build
 
 You need Hyprland 0.56 or newer, Blood 0.0.28 in `~/.blood`, and Clang 21. Blood changes between
@@ -43,8 +45,19 @@ claude mcp add blooddesk -- ~/.local/bin/blooddesk mcp
 ```
 
 The tools are `computer`, `open`, `windows` and `desktop`, as in agentdesk, plus `batch`, which runs
-several actions in one call. Every action returns a picture unless the agent passes
-`screenshot: false`.
+several actions in one call.
+
+An agent spends most of its time between calls, so version 2 is about needing fewer of them:
+
+- `read` lists the controls of a window as text, with number, role, name, content and position.
+- `target` names a control instead of a position: `"target": "Save"`, or `"#12"` from `read`.
+- `fill` replaces the text of a field.
+- `wait_for` returns when a text shows, for results that come later.
+- `reply` chooses what comes back: `picture` (default), `changes` for only the part that changed,
+  `text` for the controls that changed, or `none`.
+
+`read` works where applications describe their controls to screen readers: GTK 3, GTK 4 and Chromium
+are tested. Terminals, games and drawings need pictures and positions.
 
 From a terminal: `blooddesk start`, `blooddesk toggle`, `blooddesk takeover`, `blooddesk release`,
 `blooddesk watch`, `blooddesk stop`. `blooddesk --help` lists the rest.
@@ -63,10 +76,46 @@ agentdesk spends most of its time in fixed pauses and in starting helper program
 `bench/compare/bench.py` measures both tools on the same tasks, and `bench/compare/reliable.py`
 counts lost input and stale pictures on fast and slow applications.
 
-Medians in ms of 15 rounds on native Wayland, on one laptop. The agentdesk columns come from an
-earlier run of the same tasks.
+### Version 0.0.2 against 0.0.1
 
-| Task | agentdesk | agentdesk, pauses off | blooddesk | blooddesk, no picture |
+Medians in ms on one laptop, both versions running at once and taking turns: 8 rounds on Wayland, 6 on
+X11. Every input arrived.
+
+| Task | 0.0.1 | 0.0.2 |
+|---|---|---|
+| Screenshot | 9 | 10 |
+| Click | 26 | 28 |
+| Click a field, type symbols | 75 | 49 |
+| Click a field, type Urdu | 94 | 55 |
+| Scroll | 28 | 34 |
+| Ctrl+S that shows nothing | 45 | 33 |
+| Form, 6 calls | 208 | 160 |
+| Form, one `batch` | 127 | 50 |
+| Form, 6 calls, no picture | 16 | 25 |
+| X11: click | 57 | 58 |
+| X11: form, 6 calls | 401 | 405 |
+| X11: form, one `batch` | 134 | 134 |
+
+Screenshots, clicks and scrolling did not get faster, and neither did X11 applications or terminals
+(foot and Alacritty: 60 files typed per version, none wrong). The form without pictures got slower.
+
+On windows that react late, neither version lost an input: 320 runs of 0.0.1 and 520 of 0.0.2. About a
+quarter of the pictures came too early in both, nearly all from the window that sits idle for 250 ms before
+it reacts. The text warned each time, and `wait_for` avoids it.
+
+The larger gain is in what a whole task costs the agent. `bench/compare/whole.py`, 10 runs each, no wrong results:
+
+| Task | 0.0.1 | 0.0.2 |
+|---|---|---|
+| Fill in a window | 2 calls, 135 ms, 2 pictures | 2 calls, 118 ms, no picture, 1,008 letters |
+| Fill in a web page that answers after 0.4 s | 3 calls, 513 ms, 3 pictures | 2 calls, 527 ms, no picture, 1,366 letters |
+
+### 0.0.1 against other tools
+
+Medians in ms of 15 rounds on native Wayland. The agentdesk columns come from an earlier run of the same
+tasks. Timings shift with the load of the laptop, so compare columns only within one table.
+
+| Task | agentdesk | agentdesk, pauses off | blooddesk 0.0.1 | blooddesk, no picture |
 |---|---|---|---|---|
 | Screenshot | 78 | 80 | 8 | |
 | Click | 800 | 179 | 47 | 11 |
@@ -104,7 +153,7 @@ for longer before it reacts gives an early picture. Raise `settle_ms` to wait lo
 |---|---|
 | Screen changed after N ms. | The picture shows the result. |
 | … in a small part so far. | Only something small changed. More may follow. |
-| Nothing visible changed. | Nothing happened within `settle_ms` (30), or 50 to 100 ms for X11 applications and browsers. |
+| Nothing visible changed. | Nothing happened within `settle_ms` (18), or 50 to 100 ms for X11 applications and browsers. |
 | The screen is still changing. | An animation or a page load is running. |
 | The application is still busy. | Take another picture before relying on this one. |
 
@@ -114,7 +163,7 @@ timer or the network answers. For that, the `wait_for_change` action waits for t
 ## Differences from agentdesk
 
 - The cursor does not glide and buttons are not held down. `cursor_glide_ms` and `press_ms` bring both back.
-- The cursor is always in the picture; there is no `screenshot_cursor` setting.
+- The cursor is in the agent's pictures unless `screenshot_cursor` is false. The live preview always shows it, and marks clicks with a ring (`click_ring`).
 - Settings live in `~/.config/blooddesk/config.json`, or in `BLOODDESK_<KEY>` variables. The two
   tools share nothing and can run side by side.
 
@@ -132,5 +181,7 @@ timer or the network answers. For that, the `wait_for_change` action waits for t
 BLOOD_CC=$PWD/tools/clang blood test
 python3 bench/compare/bench.py bin/blooddesk wayland 15 out.jsonl && python3 bench/compare/sum.py out.jsonl
 python3 bench/compare/web.py bin/blooddesk 5             # counts unfinished pictures of Chromium
+python3 bench/compare/term.py 10 bin/blooddesk           # types files into foot and Alacritty
+python3 bench/compare/whole.py OLD NEW 5                 # calls, pictures and time of whole tasks
 python3 bench/compare/cycles.py bin/blooddesk 10 busy    # counts crashes left by starting and stopping
 ```
