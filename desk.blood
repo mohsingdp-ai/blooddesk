@@ -133,11 +133,16 @@ fn write_bus(dir: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.
 /// Starts the desktop, or returns the running one. Two agents that start it at once share it.
 pub fn start(cfg: blooddesk.config.Settings) -> State needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { blooddesk.sys.Fail } {
     let _ = host()?
+    // Hyprland aborts when it cannot reach the display it should open its window on.
+    let display = std.sys.Env.var_non_empty("WAYLAND_DISPLAY") ?? ""
+    if display.is_empty() { fail blooddesk.sys.die("blooddesk needs to run inside a Wayland session (WAYLAND_DISPLAY is unset)") }
+    let _ = blooddesk.sys.Sys.close(blooddesk.sys.dial(if display.starts_with("/") { display } else { "${blooddesk.hypr.runtime_root()}/$display" })?)
     let p = paths()
     std.sys.Fs.make_dir_all(p.dir) catch { e => fail io(e) }
     let lock = std.sys.Fs.lock_path_within("${p.dir}/start.lock", std.time.seconds(20)) catch { e => fail blooddesk.sys.die("another start of the desktop is stuck") }
     defer std.sys.Fs.Lock.release(move lock)
     if state() is .Some(s) { return s }
+    close_orphan(p)
     let problem = blooddesk.sys.die("the agent desktop did not start")
     // Right after another one exited, a compositor sometimes gets no graphics memory. Try again.
     for attempt in 0..3u64 {
@@ -245,15 +250,66 @@ fn end_session(session: i64) needs { blooddesk.sys.Sys, std.sys.Clock } {
     }
 }
 
+/// Asks everything on the desktop to quit while its screen and bus are still there, and waits a
+/// moment. Programs that lose them first may crash on their way out; the desktop's portal always does.
+fn close_apps(s: State) needs { blooddesk.sys.Sys, std.sys.Fs, std.sys.Clock } {
+    let asked: Vec<i64> = []
+    let until = std.sys.Clock.now() + blooddesk.sys.ms(1500)
+    while std.sys.Clock.now() < until {
+        let all = blooddesk.proc.members(s.session)
+        // The desktop itself: its bus runner, the bus and the compositor.
+        let own: Vec<i64> = [s.session, s.pid]
+        for m in all { if m.1 == s.session { own.push(m.0) } }
+        let apps: Vec<i64> = []
+        let x11: Vec<i64> = []
+        for m in all {
+            if own.contains(m.0) { continue }
+            // Helpers end with the program that started them.
+            let helper = false
+            for n in all { if n.0 == m.1 && !own.contains(n.0) { helper = true } }
+            if m.1 == s.pid && blooddesk.proc.name(m.0) == "Xwayland" { x11.push(m.0) }
+            else if !helper { apps.push(m.0) }
+        }
+        if apps.is_empty() && x11.is_empty() { return }
+        // The X11 server goes last. It aborts when the compositor vanishes while it starts, and does
+        // not heed a request to quit. With no application left it has nothing to lose.
+        for pid in if apps.is_empty() { x11 } else { apps } {
+            if asked.contains(pid) { continue }
+            asked.push(pid)
+            let _ = blooddesk.sys.Sys.kill(pid.to_i32(), if apps.is_empty() { 9 } else { 15 })
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
 pub fn stop() -> bool needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let .Some(s) = state() else { return false }
-    let p = paths()
-    std.sys.Fs.remove(p.state) catch { _ => {} }
+    std.sys.Fs.remove(paths().state) catch { _ => {} }
+    close(s)
+    true
+}
+
+/// Closes a desktop whose start or stop was cut short, such as by an agent that got killed.
+fn close_orphan(p: Paths) needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let session = std.num.parse_i64((std.sys.Fs.read_text("${p.dir}/pid") catch { _ => return }).trim()) ?? 0
+    if session <= 1 { return }
+    // The number may belong to someone else by now. Our bus runner and compositor name our files.
+    if !blooddesk.proc.command(session).contains("${p.dir}/") { return }
+    match find(session) {
+        .Some(s) => close(s),
+        .None => end_session(session),
+    }
+}
+
+fn close(s: State) needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    close_apps(s)
+    // Hyprland 0.57 crashes when it exits within half a second of a screen capture, anyone's.
+    // Without the screen there is no capture left.
+    let _ = blooddesk.hypr.ask(s.instance, "/output remove ${blooddesk.hypr.SCREEN}") catch { _ => "" }
     blooddesk.hypr.dispatch(s.instance, "hl.dsp.exit()") catch { _ => {} }
     let until = std.sys.Clock.now() + blooddesk.sys.ms(3000)
     while std.sys.Clock.now() < until && blooddesk.proc.alive(s.pid) { std.sys.Clock.sleep(std.time.millis(5)) }
     end_session(s.session)
-    true
 }
 
 // --- the window on the user's session ---

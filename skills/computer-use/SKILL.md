@@ -13,6 +13,7 @@ You have a desktop of your own, with its own cursor, keyboard and clipboard. The
 2. Act. When you already know the next steps (click a field, type, Tab, type, Return), send them in one `batch`.
 3. Read the text that comes back, then the picture:
    - "Screen changed": the picture shows the reaction.
+   - "in one place so far": the control reacted; more may follow. Look again if you expect more.
    - "Nothing visible changed": find out why; do not repeat the same click.
    - "still changing" or "still busy": look again before you rely on it.
 4. When the result you expect comes later, such as a page that loads or a search that runs, use `wait_for_change`. It returns as soon as the screen differs from your last picture.

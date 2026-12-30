@@ -248,6 +248,9 @@ pub fn Computer.move_to(mut c: Computer, x: i64, y: i64) needs { blooddesk.sys.S
             c.s.pump(10)?
         }
     }
+    // A window that opened under a resting cursor learns of it only once it moves. Until then its
+    // clicks are lost, so come from the pixel next to the target.
+    c.jump(if x > 0 { x - 1 } else { x + 1 }, y)
     c.jump(x, y)
     c.s.c.flush()?
 }
@@ -260,6 +263,12 @@ pub fn Computer.click(mut c: Computer, x: i64, y: i64, button: u32, count: u64) 
     c.move_to(x, y)?
     let hold = c.cfg.int("press_ms")
     for i in 0..count {
+        if i > 0 {
+            // X11 stamps events in whole milliseconds, and Chromium takes two presses with the same
+            // stamp for one event.
+            let next = std.sys.Clock.now() + blooddesk.sys.ms(8)
+            while std.sys.Clock.now() < next { c.s.pump(2)? }
+        }
         c.s.button(button, true)
         if hold > 0 { c.s.pump(hold.to_i32())? }
         c.s.button(button, false)
