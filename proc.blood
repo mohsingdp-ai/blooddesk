@@ -1,0 +1,47 @@
+/// Asks the kernel whether an application is still working on the input it got.
+namespace blooddesk.proc
+
+fn text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+/// The fields of /proc/PID/stat after the command name: state, parent, group, session, ...
+pub fn stat(pid: i64) -> Vec<str> needs { std.sys.Fs } {
+    let s = text("/proc/$pid/stat")
+    let at = s.rfind(")") ?? 0
+    if at == 0 { return [] }
+    s[at + 1..s.len()].trim().split(" ")
+}
+
+/// Running, waiting for a disk, or deliberately sleeping. An application that waits for its next
+/// event sits in poll, epoll or a futex instead.
+pub fn working(pid: i64) -> bool needs { std.sys.Fs } {
+    let f = stat(pid)
+    if f.is_empty() { return false }
+    if f[0] == "R" || f[0] == "D" { return true }
+    text("/proc/$pid/wchan").contains("nanosleep")
+}
+
+/// The descendants of `pid`, at most `limit`.
+pub fn children(pid: i64, limit: u64) -> Vec<i64> needs { std.sys.Fs } {
+    let out: Vec<i64> = [pid]
+    let at: u64 = 0
+    while at < out.len() && out.len() < limit {
+        let p = out[at]
+        at += 1
+        let tasks = std.sys.Fs.list("/proc/$p/task") catch { _ => [] }
+        for t in tasks {
+            let line = text("/proc/$p/task/${t.name}/children")
+            for w in line.split(" ") {
+                let n = std.num.parse_i64(w) ?? 0
+                if n > 0 && out.len() < limit { out.push(n) }
+            }
+        }
+    }
+    out.slice(1, out.len())
+}
+
+pub fn alive(pid: i64) -> bool needs { std.sys.Fs } {
+    let f = stat(pid)
+    !f.is_empty() && f[0] != "Z"
+}

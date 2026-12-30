@@ -1,0 +1,5 @@
+#!/bin/sh
+# Clang driver for Blood. The system Clang 23.1.5 has a known loop-vectorization miscompile
+# at -O2/-O3 (fixed in 23.1.8), so builds use Arch's clang21, unpacked in the home folder.
+R=${BLOODDESK_CLANG_ROOT:-$HOME/.local/share/blooddesk-toolchain/usr/lib/llvm21}
+LD_LIBRARY_PATH=$R/lib exec "$R/bin/clang" "$@"

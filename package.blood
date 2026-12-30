@@ -1,0 +1,13 @@
+Package {
+    name: "blooddesk"
+    version: "0.1.0"
+    entry: "blooddesk.main"
+    toolchain: "0.0.28"
+    deps: [Dep { name: "image", source: .Blood }]
+    ffi: Ffi {
+        symbols: [
+            "socket", "connect", "send", "sendmsg", "recvmsg", "poll", "memfd_create", "ftruncate",
+            "mmap", "munmap", "close", "read", "write", "pread", "signal", "kill", "pipe2", "open", "fcntl", "ioctl",
+        ]
+    }
+}

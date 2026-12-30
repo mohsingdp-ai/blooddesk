@@ -1,0 +1,84 @@
+/// Quoting and splitting shell words, and running helper programs.
+namespace blooddesk.shell
+
+pub fn quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+pub fn quote_all(words: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for w in words { out.push(if !w.is_empty() && blooddesk.config.plain(w, "_-./:=,@%+") { w.clone() } else { quote(w) }) }
+    std.text.join(out, " ")
+}
+
+/// Splits a command line into words like a POSIX shell. Fails on an unclosed quote.
+pub fn split(line: str) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let any = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' {
+            if any { out.push(word.to_str()?) }
+            word.clear()
+            any = false
+        } else if b == '\'' {
+            any = true
+            i += 1
+            while i < line.len() && line.byte(i) != '\'' {
+                word.push_byte(line.byte(i))
+                i += 1
+            }
+            if i == line.len() { fail std.Malformed { at: i } }
+        } else if b == '"' {
+            any = true
+            i += 1
+            while i < line.len() && line.byte(i) != '"' {
+                if line.byte(i) == '\\' && i + 1 < line.len() && blooddesk.config.has("\"\\$$`", line.byte(i + 1)) { i += 1 }
+                word.push_byte(line.byte(i))
+                i += 1
+            }
+            if i == line.len() { fail std.Malformed { at: i } }
+        } else {
+            if b == '\\' {
+                i += 1
+                if i == line.len() { fail std.Malformed { at: i } }
+            }
+            any = true
+            word.push_byte(line.byte(i))
+        }
+        i += 1
+    }
+    if any { out.push(word.to_str()?) }
+    out
+}
+
+/// The full path of a program on PATH.
+pub fn find(program: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for dir in (std.sys.Env.var("PATH") ?? "/usr/bin").split(":") {
+        let path = "$dir/$program"
+        if !dir.is_empty() && (std.sys.Fs.exists(path) ?? false) { return .Some(path) }
+    }
+    .None
+}
+
+/// Runs a program to its end. The text is its output, or its complaint when `ok` is false.
+pub struct Ran { ok: bool, text: str }
+
+pub fn run(argv: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    cmd.timeout_ns = seconds * 1000000000
+    try {
+        let out = std.sys.Process.run(cmd)?
+        Ran { ok: true, text: out.stdout.clone() }
+    } catch {
+        std.sys.Nonzero { .. } => Ran { ok: false, text: "${argv[0]} failed" },
+        std.sys.IoError { .. } => Ran { ok: false, text: "cannot run ${argv[0]}" },
+    }
+}
+
+test "split follows the shell's quoting" {
+    assert split("a 'b c' \"d \\\" e\" f\\ g ''")? == ["a", "b c", "d \" e", "f g", ""]
+    assert split(quote_all(["it's", "a b", "", "سلام"]))? == ["it's", "a b", "", "سلام"]
+    assert (try split("a 'b")).is_err()
+}

@@ -1,0 +1,267 @@
+/// Settings: defaults, overridden by ~/.config/blooddesk/config.json, then by BLOODDESK_<KEY>.
+/// The option names and most defaults follow agentdesk (MIT, see LICENSE), so its users feel at home.
+namespace blooddesk.config
+
+pub struct Option_ {
+    key: str
+    /// The default as JSON; its type is the option's type.
+    default: str
+    help: str
+    /// Takes effect only after a restart of the desktop.
+    restart: bool = false
+    choices: Vec<str>
+    min: f64 = 0.0
+    max: f64 = 1000000000.0
+}
+
+fn opt(key: str, default: str, help: str) -> Option_ {
+    Option_ { key: key.clone(), default: default.clone(), help: help.clone(), choices: [] }
+}
+
+fn fixed(key: str, default: str, help: str) -> Option_ { Option_ { restart: true, ..opt(key, default, help) } }
+
+fn ranged(move o: Option_, min: f64, max: f64) -> Option_ { Option_ { min, max, ..o } }
+
+pub fn options() -> Vec<Option_> {
+    [
+        ranged(fixed("width", "1280", "Desktop width in pixels. Screenshots map 1:1 to click coordinates"), 320.0, 7680.0),
+        ranged(fixed("height", "800", "Desktop height in pixels"), 240.0, 4320.0),
+        fixed("accent", "\"#ff7a1a\"", "Colour of the agent cursor and of the window frame"),
+        opt("takeover_accent", "\"#3d9bff\"", "Frame colour while you have taken over"),
+        fixed("label", "\"Claude\"", "Name tag next to the agent cursor. Empty for a bare arrow"),
+        ranged(fixed("cursor_size", "32", "Size of the agent cursor"), 24.0, 64.0),
+        ranged(opt("frame_width", "3", "Width of the frame around the desktop's window"), 0.0, 20.0),
+        fixed("background", "\"#1e1f29\"", "Background colour of the desktop"),
+        ranged(fixed("rounding", "8", "Corner radius of windows inside the desktop"), 0.0, 40.0),
+        ranged(fixed("gaps_in", "4", "Gap between windows inside the desktop"), 0.0, 100.0),
+        ranged(fixed("gaps_out", "8", "Gap between windows and the desktop's edge"), 0.0, 100.0),
+        fixed("float_windows", "true", "Windows float and open centred. false tiles them"),
+        fixed("close_key", "\"ALT + F4\"", "Closes the focused window inside while you have taken over. Empty turns it off"),
+        fixed("kb_layout", "\"\"", "Layout of your keyboard inside the desktop, e.g. de. Empty copies yours"),
+        fixed("kb_variant", "\"\"", "Variant of that layout. Empty copies yours"),
+        opt("start_hidden", "false", "Start the desktop without showing its window"),
+        fixed("workspace", "\"blooddesk\"", "Hidden workspace the window opens on before it is shown"),
+        opt("browser", "\"\"", "Browser for `open` with a URL (Chromium family or Firefox). Empty picks one"),
+        opt("browser_args", "[]", "Extra arguments for that browser"),
+        opt("browser_keyring", "false", "Let that browser use your keyring. With isolate_dbus it then asks for your password at every start"),
+        fixed("isolate_dbus", "true", "Give apps on the desktop their own D-Bus session so they open there"),
+        ranged(opt("settle_ms", "400", "Longest wait for a reaction when nothing, or only the clicked control, changed. A clear change ends the wait at once"), 0.0, 10000.0),
+        ranged(opt("open_wait_ms", "10000", "Longest wait for a started app to show its window. It ends as soon as the window is drawn"), 0.0, 60000.0),
+        ranged(opt("cursor_glide_ms", "0", "Time the cursor glides to its target, for people watching. 0 jumps"), 0.0, 3000.0),
+        ranged(opt("press_ms", "0", "How long a mouse button stays down in a click, for apps that need it"), 0.0, 1000.0),
+        opt("terminal_classes", "[\"foot\",\"alacritty\",\"kitty\",\"ghostty\",\"wezterm\",\"xterm\",\"konsole\",\"terminal\"]", "Window classes (substrings) that paste with ctrl+shift+v instead of ctrl+v"),
+        opt("share_clipboard", "true", "Share the clipboard with the desktop while you have taken over. It is emptied when the agent gets control back"),
+        opt("notify_handover", "true", "Send a notification when the agent hands control to you"),
+        opt("idle_stop_minutes", "15", "Stop the desktop after this many idle minutes while the agent has control. 0 keeps it running"),
+        opt("stop_on_exit", "true", "Stop a desktop the agent started itself when its session ends"),
+        opt("preview", "true", "Dock a live preview next to the agent's chat when it runs inside Herdr"),
+        Option_ { choices: ["auto", "right", "down"], ..opt("preview_split", "\"auto\"", "Where the preview docks") },
+        ranged(opt("preview_ratio", "0.62", "Split ratio handed to Herdr when the preview docks"), 0.1, 0.9),
+        opt("default_role", "\"admin\"", "Role of agents without an entry in agents"),
+        opt("agents", "{}", "Role per agent: MCP client name (or glob) -> role"),
+        opt("roles", "{}", "Custom roles, and overrides of the built-in ones"),
+    ]
+}
+
+pub struct Settings {
+    values: Map<str, std.json.Value>
+    /// Where each value came from: default, file, or the environment variable.
+    sources: Map<str, str>
+}
+
+pub fn Settings.int(s: Settings, key: str) -> u64 {
+    match s.values.get_view(key) { .Some(v) => (v.as_f64() ?? 0.0).to_u64(), .None => 0 }
+}
+
+pub fn Settings.flag(s: Settings, key: str) -> bool {
+    match s.values.get_view(key) { .Some(v) => v.as_bool() ?? false, .None => false }
+}
+
+pub fn Settings.text(s: Settings, key: str) -> str {
+    match s.values.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+pub fn Settings.list(s: Settings, key: str) -> Vec<str> {
+    match s.values.get_view(key) { .Some(v) => strings(v), .None => [] }
+}
+
+pub fn strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(x) { if x.as_str() is .Some(t) { out.push(move t) } }
+    }
+    out
+}
+
+pub fn Settings.default() -> Settings {
+    let s = Settings { values: Map.new(), sources: Map.new() }
+    for o in options() {
+        s.values.insert(o.key.clone(), std.json.Value.parse(o.default) catch { _ => std.json.Value.Null })
+        s.sources.insert(o.key.clone(), "default")
+    }
+    s
+}
+
+fn wrong(key: str, want: str, got: std.json.Value) -> blooddesk.sys.Fail {
+    blooddesk.sys.die("$key must be $want, got ${got.encode()}")
+}
+
+/// Turns a value from the file, the environment or the command line into the option's type and
+/// range.
+pub fn check(o: Option_, raw: std.json.Value) -> std.json.Value fails { blooddesk.sys.Fail } {
+    let default = std.json.Value.parse(o.default) catch { _ => std.json.Value.Null }
+    // Text from the environment and the command line becomes the option's type.
+    let v = raw.clone()
+    if raw.as_str() is .Some(t) {
+        if default.is_bool() {
+            v = match std.text.ascii_lower_str(t.trim()) {
+                "1" | "true" | "yes" | "on" => std.json.Value.Bool(true),
+                "0" | "false" | "no" | "off" => std.json.Value.Bool(false),
+                _ => fail wrong(o.key, "true or false", raw),
+            }
+        } else if default.is_number() || default.is_object() || (default.is_array() && t.trim().starts_with("[")) {
+            v = std.json.Value.parse(t.trim()) catch { _ => fail wrong(o.key, if default.is_number() { "a number" } else { "JSON" }, raw) }
+        } else if default.is_array() {
+            let parts = ""
+            for p in t.split(",") {
+                if p.trim().is_empty() { continue }
+                if !parts.is_empty() { parts.push(",") }
+                parts.push(std.json.encode(p.trim().clone()))
+            }
+            v = std.json.Value.parse("[$parts]") catch { _ => fail wrong(o.key, "a list", raw) }
+        }
+    }
+    if default.is_bool() && !v.is_bool() { fail wrong(o.key, "true or false", raw) }
+    if default.is_number() {
+        let .Some(n) = v.as_f64() else { fail wrong(o.key, "a number", raw) }
+        if n < o.min { fail wrong(o.key, "at least ${o.min}", raw) }
+        if n > o.max { fail wrong(o.key, "at most ${o.max}", raw) }
+        if !o.default.contains(".") && n != n.to_i64().to_f64() { fail wrong(o.key, "a whole number", raw) }
+    }
+    if default.is_array() && (!v.is_array() || strings(v).len() != v.len()) { fail wrong(o.key, "a list of strings", raw) }
+    if default.is_object() && !v.is_object() { fail wrong(o.key, "a JSON object", raw) }
+    if default.is_str() {
+        let .Some(t) = v.as_str() else { fail wrong(o.key, "text", raw) }
+        if !o.choices.is_empty() && !o.choices.contains(t) { fail wrong(o.key, "one of ${std.text.join(o.choices, ", ")}", raw) }
+        match o.key {
+            "accent" | "takeover_accent" | "background" => { v = std.json.Value.Str(colour(t) catch { _ => fail wrong(o.key, "a hex colour like #ff7a1a", raw) }) }
+            // These end up inside Hyprland's own configuration.
+            "close_key" => if !plain(t, " +_") { fail wrong(o.key, "a key like ALT + F4", raw) },
+            "workspace" => if t.is_empty() || !plain(t, "._-") { fail wrong(o.key, "a plain name", raw) },
+            _ => {}
+        }
+    }
+    v
+}
+
+/// Only ASCII letters, digits and the characters in `extra`.
+pub fn plain(t: str, extra: str) -> bool {
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !ok && !has(extra, b) { return false }
+    }
+    true
+}
+
+/// Whether `set` holds the ASCII byte `b`. Bytes of other characters never match.
+pub fn has(set: str, b: u8) -> bool {
+    for i in 0..set.len() { if set.byte(i) == b { return true } }
+    false
+}
+
+fn colour(t: str) -> str fails { std.Malformed } {
+    let s = std.text.ascii_lower_str(t.trim().replace("#", ""))
+    for i in 0..s.len() { if !has("0123456789abcdef", s.byte(i)) { fail std.Malformed { at: i } } }
+    if s.len() == 3 { s = "${s[0..1]}${s[0..1]}${s[1..2]}${s[1..2]}${s[2..3]}${s[2..3]}" }
+    if s.len() != 6 { fail std.Malformed { at: 0 } }
+    "#$s"
+}
+
+pub fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "/tmp" }
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${home()}/.config"}/blooddesk/config.json"
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    "${std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "${home()}/.local/share"}/blooddesk"
+}
+
+/// Private to the user: the runtime folder itself is.
+pub fn runtime_dir() -> str needs { std.sys.Env } { "${blooddesk.hypr.runtime_root()}/blooddesk" }
+
+/// The config file as written, without defaults.
+pub fn read_file() -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let path = config_path()
+    let text = std.sys.Fs.read_text(path) catch { _ => "{}" }
+    let v = std.json.Value.parse(text) catch { e => fail blooddesk.sys.die("$path is not valid JSON: $e") }
+    if !v.is_object() { fail blooddesk.sys.die("$path must contain a JSON object") }
+    v
+}
+
+pub fn resolve(file: std.json.Value) -> Settings needs { std.sys.Env } fails { blooddesk.sys.Fail } {
+    let s = Settings.default()
+    for o in options() {
+        if file.get_view(o.key) is .Some(v) {
+            s.values.insert(o.key.clone(), check(o, v)?)
+            s.sources.insert(o.key.clone(), "file")
+        }
+        let name = env_name(o.key)
+        if std.sys.Env.var(name) is .Some(t) {
+            s.values.insert(o.key.clone(), check(o, std.json.Value.Str(move t))?)
+            s.sources.insert(o.key.clone(), move name)
+        }
+    }
+    let wrong = blooddesk.roles.problems(s)
+    if !wrong.is_empty() { fail blooddesk.sys.die(std.text.join(wrong, "; ")) }
+    s
+}
+
+pub fn env_name(key: str) -> str { "BLOODDESK_${std.text.ascii_upper_str(key)}" }
+
+pub fn load() -> Settings needs { std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    resolve(read_file()?) catch { e => fail blooddesk.sys.die("${config_path()}: ${e.msg}") }
+}
+
+/// Checks everything, then replaces the config file in one step.
+pub fn write_file(v: std.json.Value) needs { std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let _ = resolve(v)?
+    let path = config_path()
+    let text = std.json.format_pretty(v.encode()) catch { _ => v.encode() }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("$text\n"))?
+    } catch { e => fail blooddesk.sys.die("cannot write $path") }
+}
+
+/// `v` with `key` set, or removed when `to` is `.None`. Other members keep their order.
+pub fn with(v: std.json.Value, key: str, to: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    let done = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                if to is .Some(x) { out.push(key, x) }
+                done = true
+            } else { out.push(keys[i], values[i]) }
+        }
+    }
+    if !done { if to is .Some(x) { out.push(key, x) } }
+    out.finish()
+}
+
+pub fn option(key: str) -> Option_ fails { blooddesk.sys.Fail } {
+    for o in move options() { if o.key == key { return o } }
+    fail blooddesk.sys.die("unknown setting '$key'; see `blooddesk config keys`")
+}
+
+test "settings take the option's type and range from text" {
+    assert check(option("width")?, std.json.Value.Str("1920"))?.as_u64() == .Some(1920)
+    assert check(option("preview")?, std.json.Value.Str("off"))?.as_bool() == .Some(false)
+    assert check(option("accent")?, std.json.Value.Str("#FA0"))?.as_str() == .Some("#ffaa00")
+    assert strings(check(option("browser_args")?, std.json.Value.Str("--a, --b"))?) == ["--a", "--b"]
+    for bad in [("width", "100"), ("width", "1300.5"), ("preview", "maybe"), ("accent", "red"), ("accent", "سلام"), ("workspace", "سلام"), ("workspace", "a b"), ("close_key", "F4\") os.exit(")] {
+        assert (try check(option(bad.0)?, std.json.Value.Str(bad.1.clone()))).is_err()
+    }
+}

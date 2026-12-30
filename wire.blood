@@ -1,0 +1,169 @@
+/// The Wayland wire format: one connection, requests out, events in, file descriptors both ways.
+namespace blooddesk.wire
+
+@derive(Copy)
+pub struct Event { obj: u32, op: u16, at: u64, len: u64 }
+
+pub struct Conn {
+    fd: i32
+    /// Next free client object id.
+    next: u32
+    /// Received bytes; `[pos, len)` is not parsed yet. Event bodies point into it.
+    inb: std.bytes.Bytes
+    pos: u64
+    fds: Vec<i32>
+    out: std.bytes.Bytes
+    msg_at: u64
+    /// Address of a private scratch mapping for `msghdr`, `iovec`, control data and payload.
+    page: u64
+}
+
+const DATA_AT: u64 = 4096
+const DATA_MAX: u64 = 65536
+
+pub fn Conn.open(path: str) -> Conn needs { blooddesk.sys.Sys } fails { blooddesk.sys.Fail } {
+    let page = blooddesk.sys.Sys.mmap(0, DATA_AT + DATA_MAX, 3, 0x22, -1, 0)
+    if page == 0 || page == std.u64.MAX { fail blooddesk.sys.die("cannot map a scratch page") }
+    let fd = blooddesk.sys.dial(path)?
+    Conn {
+        fd, next: 2, inb: std.bytes.Bytes.new(), pos: 0, fds: [], out: std.bytes.Bytes.new(), msg_at: 0, page,
+    }
+}
+
+pub fn Conn.close(mut c: Conn) needs { blooddesk.sys.Sys } {
+    let _ = blooddesk.sys.Sys.close(c.fd)
+    for fd in c.fds { let _ = blooddesk.sys.Sys.close(fd) }
+    c.fds.clear()
+    let _ = blooddesk.sys.Sys.munmap(c.page, DATA_AT + DATA_MAX)
+}
+
+pub fn Conn.new_id(mut c: Conn) -> u32 {
+    let id = c.next
+    c.next += 1
+    id
+}
+
+// --- requests ---
+
+pub fn Conn.begin(mut c: Conn, obj: u32, op: u16) {
+    c.msg_at = c.out.len()
+    c.out.push_u32_le(obj)
+    c.out.push_u32_le(op.to_u32())
+}
+
+pub fn Conn.u(mut c: Conn, x: u32) { c.out.push_u32_le(x) }
+
+pub fn Conn.i(mut c: Conn, x: i32) { c.out.push_u32_le(x.to_u32()) }
+
+pub fn Conn.s(mut c: Conn, x: str) {
+    c.out.push_u32_le((x.len() + 1).to_u32())
+    c.out.push_str(x)
+    c.out.push_byte(0)
+    while c.out.len() % 4 != 0 { c.out.push_byte(0) }
+}
+
+pub fn Conn.end(mut c: Conn) {
+    let size = c.out.len() - c.msg_at
+    let op = c.out.byte(c.msg_at + 4).to_u32()
+    c.out.put_u32_le(c.msg_at + 4, (size.to_u32() << 16) | op)
+}
+
+pub fn Conn.flush(mut c: Conn) needs { blooddesk.sys.Sys } fails { blooddesk.sys.Fail } {
+    let at: u64 = 0
+    while at < c.out.len() {
+        let n = blooddesk.sys.Sys.send(c.fd, c.out.view_of()[at..c.out.len()], 0x4000)
+        if n <= 0 { fail blooddesk.sys.die("lost the connection to the desktop") }
+        at += n.to_u64()
+    }
+    c.out.clear()
+}
+
+/// Sends the queued requests with `fd` attached. The last one must be the request that carries it.
+pub fn Conn.flush_fd(mut c: Conn, fd: i32) needs { blooddesk.sys.Sys, std.Unsafe } fails { blooddesk.sys.Fail } {
+    let n = c.out.len()
+    if n > DATA_MAX { fail blooddesk.sys.die("request too large") }
+    let data = std.ffi.MutPtr.from_raw<u8>(c.page + DATA_AT)
+    for i in 0..n { data.write_at(i, c.out.byte(i)) }
+    c.header(n, 24)
+    // struct cmsghdr { size_t len = 20; int level = SOL_SOCKET; int type = SCM_RIGHTS; int fd }
+    let w = std.ffi.MutPtr.from_raw<u32>(c.page + 256)
+    w.write_at(0, 20)
+    w.write_at(1, 0)
+    w.write_at(2, 1)
+    w.write_at(3, 1)
+    w.write_at(4, fd.to_u32())
+    w.write_at(5, 0)
+    let sent = blooddesk.sys.Sys.sendmsg(c.fd, c.page, 0x4000)
+    if sent != n.to_i64() { fail blooddesk.sys.die("lost the connection to the desktop") }
+    c.out.clear()
+}
+
+/// Fills `struct msghdr` at the start of the page, one `iovec` at 128, control data at 256.
+fn Conn.header(c: Conn, data_len: u64, control_len: u64) needs { std.Unsafe } {
+    let q = std.ffi.MutPtr.from_raw<u64>(c.page)
+    q.write_at(0, 0)
+    q.write_at(1, 0)
+    q.write_at(2, c.page + 128)
+    q.write_at(3, 1)
+    q.write_at(4, c.page + 256)
+    q.write_at(5, control_len)
+    q.write_at(6, 0)
+    q.write_at(16, c.page + DATA_AT)
+    q.write_at(17, data_len)
+}
+
+// --- events ---
+
+/// Reads once from the socket. False when nothing arrived within `timeout_ms`.
+pub fn Conn.fill(mut c: Conn, timeout_ms: i32) -> bool needs { blooddesk.sys.Sys, std.Unsafe } fails { blooddesk.sys.Fail } {
+    if !blooddesk.sys.readable(c.fd, timeout_ms) { return false }
+    c.header(DATA_MAX, 512)
+    let n = blooddesk.sys.Sys.recvmsg(c.fd, c.page, 0x40000000)
+    if n <= 0 { fail blooddesk.sys.die("the desktop closed the connection") }
+    if c.pos > 0 {
+        c.inb.consume(c.pos)
+        c.pos = 0
+    }
+    let data = std.ffi.MutPtr.from_raw<u8>(c.page + DATA_AT)
+    for i in 0..n.to_u64() { c.inb.push_byte(data.read_at(i)) }
+    let q = std.ffi.MutPtr.from_raw<u64>(c.page)
+    let used = q.read_at(5)
+    let at: u64 = 0
+    while at + 16 <= used {
+        let len = std.ffi.MutPtr.from_raw<u64>(c.page + 256 + at).read()
+        if len < 16 { break }
+        let w = std.ffi.MutPtr.from_raw<u32>(c.page + 256 + at)
+        if w.read_at(2) == 1 && w.read_at(3) == 1 {
+            for i in 0..(len - 16) / 4 { c.fds.push(w.read_at(4 + i).to_i32()) }
+        }
+        at += (len + 7) / 8 * 8
+    }
+    true
+}
+
+/// The next complete event already received.
+pub fn Conn.next_event(mut c: Conn) -> Option<Event> {
+    if c.inb.len() - c.pos < 8 { return .None }
+    let obj = c.word(c.pos)
+    let w = c.word(c.pos + 4)
+    let size = (w >> 16).to_u64()
+    if size < 8 || c.inb.len() - c.pos < size { return .None }
+    let e = Event { obj, op: (w & 0xffff).to_u16(), at: c.pos + 8, len: size - 8 }
+    c.pos += size
+    .Some(e)
+}
+
+fn Conn.word(c: Conn, at: u64) -> u32 {
+    c.inb.byte(at).to_u32() | (c.inb.byte(at + 1).to_u32() << 8)
+        | (c.inb.byte(at + 2).to_u32() << 16) | (c.inb.byte(at + 3).to_u32() << 24)
+}
+
+/// Argument word `i` of an event.
+pub fn Conn.arg(c: Conn, e: Event, i: u64) -> u32 { c.word(e.at + i * 4) }
+
+/// The string argument that starts at word `i`.
+pub fn Conn.arg_str(c: Conn, e: Event, i: u64) -> str {
+    let n = c.arg(e, i).to_u64()
+    if n == 0 { return "" }
+    c.inb.to_str_range(e.at + i * 4 + 4, e.at + i * 4 + 4 + n - 1) ?? ""
+}

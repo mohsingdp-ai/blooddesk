@@ -1,0 +1,454 @@
+/// The MCP server: JSON-RPC over stdin and stdout, one long-lived process per agent session.
+namespace blooddesk.server
+
+const INSTRUCTIONS: str = """
+blooddesk gives you your own desktop: a separate Hyprland session with its own cursor, keyboard and clipboard. Your clicks and typing only ever reach this desktop; the user's mouse and keyboard are never touched, so they can keep working while you do.
+
+Workflow: take a screenshot first, then act with the `computer` tool (coordinates are pixels in the latest screenshot). Each action waits until the application has reacted and returns a picture. The text says whether the screen changed; if it says nothing changed or it is still changing, look again before relying on it.
+
+Be quick: when you already know the next few steps, send them together with the `batch` tool. It waits for the application between steps and returns one picture at the end. Set screenshot to false when you do not need to see the result.
+
+Use `open` to start a browser or app on the desktop and `windows` to list, focus, move, resize or maximize windows. The desktop starts on first use. The arrow with your name in screenshots is your own cursor.
+
+Dialogs (file pickers, save dialogs, password prompts of apps) open on the desktop like any other window; handle them there. Files live on the user's real disk, so downloads land in ~/Downloads where your other tools can read them.
+
+When a step needs the human (logging in, entering a password or payment data, solving a CAPTCHA), call `desktop` with action `handover` and a short message. The user takes over with their own mouse and keyboard; your input is blocked until control comes back. Only use `reclaim` when the user said they are done.
+
+When the task no longer needs the desktop, call `desktop` with action `stop`. Browser logins survive in the desktop's own profile.
+"""
+
+const POINT: str = r#""type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2"#
+
+const COMPUTER_ACTIONS: [str; 17] = ["screenshot", "left_click", "right_click", "middle_click", "double_click", "triple_click", "mouse_move", "left_click_drag", "left_mouse_down", "left_mouse_up", "scroll", "type", "key", "cursor_position", "wait", "wait_for_change", "zoom"]
+const WINDOW_ACTIONS: [str; 8] = ["list", "focus", "move", "resize", "maximize", "center", "fullscreen", "close"]
+const DESKTOP_ACTIONS: [str; 9] = ["status", "start", "stop", "restart", "show", "hide", "handover", "reclaim", "preview"]
+
+pub struct Server {
+    /// The connection to the desktop: empty, or exactly one.
+    computer: Vec<blooddesk.computer.Computer>
+    cfg: blooddesk.config.Settings
+    client: str
+    forced_role: str
+    /// The role the agent last saw in tools/list, to tell it when that changes.
+    listed: str
+    /// True once this process started the desktop on demand.
+    started: bool
+    out: Vec<u8>
+}
+
+fn enum_of(role: blooddesk.roles.Role, tool: str, actions: [str]) -> str {
+    let ok: Vec<str> = []
+    for a in actions { if role.allows_action(tool, a) { ok.push(std.json.encode(a.clone())) } }
+    std.text.join(ok, ",")
+}
+
+/// The properties of one `computer` action, shared with the steps of `batch`.
+fn action_properties(actions: str) -> str {
+    "\"action\":{\"type\":\"string\",\"enum\":[$actions]},\"coordinate\":{$POINT,\"description\":\"Target [x, y] for clicks, moves, scrolls and drag end.\"},\"start_coordinate\":{$POINT,\"description\":\"Drag start [x, y] for left_click_drag.\"},\"text\":{\"type\":\"string\",\"description\":\"Text for type, key combo(s) for key.\"},\"scroll_direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]},\"scroll_amount\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30},\"duration\":{\"type\":\"number\",\"minimum\":0,\"maximum\":30,\"description\":\"Seconds for wait; the longest wait for wait_for_change.\"}"
+}
+
+/// The tool list as JSON, trimmed to what the role allows.
+pub fn tools(role: blooddesk.roles.Role) -> str {
+    let list: Vec<str> = []
+    let acts = enum_of(role, "computer", COMPUTER_ACTIONS)
+    if !acts.is_empty() {
+        let props = action_properties(acts)
+        list.push("{\"name\":\"computer\",\"description\":\"Use the mouse and keyboard on your own desktop and take screenshots. Coordinates are [x, y] pixels from the top-left of the screenshot. Every action except cursor_position waits for the application to react and returns a fresh screenshot unless screenshot is false. key takes xdotool-style combos such as 'ctrl+l', 'Return', 'ctrl+shift+t'; several combos can be space-separated. wait_for_change returns as soon as the screen changes, e.g. when a page has loaded.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{$props,\"region\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":4,\"maxItems\":4,\"description\":\"[x1, y1, x2, y2] to magnify for zoom.\"},\"screenshot\":{\"type\":\"boolean\",\"description\":\"Return a picture afterwards. Default true; false is much faster.\"}},\"required\":[\"action\"]}}")
+        list.push("{\"name\":\"batch\",\"description\":\"Do several computer actions in one call, e.g. click a field, type, press Tab, type, press Return. Waits for the application between steps and returns one screenshot at the end. Stops at the first step that fails and says which one. Use it whenever you know the next steps without looking in between.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":50,\"items\":{\"type\":\"object\",\"properties\":{$props},\"required\":[\"action\"]}},\"screenshot\":{\"type\":\"boolean\",\"description\":\"Return a picture after the last step. Default true.\"}},\"required\":[\"steps\"]}}")
+    }
+    let ways: Vec<str> = []
+    if role.allows_action("open", "url") { ways.push("\"url\":{\"type\":\"string\",\"description\":\"URL to open in the desktop's browser.\"}") }
+    if role.allows_action("open", "command") { ways.push("\"command\":{\"type\":\"string\",\"description\":\"Shell command to launch, e.g. 'nautilus' or 'foot'.\"}") }
+    if !ways.is_empty() {
+        list.push("{\"name\":\"open\",\"description\":\"Open a URL in the desktop's browser or run a shell command that starts an app on the desktop. Returns once its window is drawn. Browsers get a dedicated profile, separate from the user's.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{${std.text.join(ways, ",")}}}}")
+    }
+    let arrange = enum_of(role, "windows", WINDOW_ACTIONS)
+    if !arrange.is_empty() {
+        list.push("{\"name\":\"windows\",\"description\":\"List windows on the desktop or arrange one: focus, move (x, y), resize (width, height), maximize, center, fullscreen (toggle) or close. window is an id from list or a case-insensitive part of the title/class; default is the focused window.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[$arrange]},\"window\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"}},\"required\":[\"action\"]}}")
+    }
+    let manage = enum_of(role, "desktop", DESKTOP_ACTIONS)
+    if !manage.is_empty() {
+        list.push("{\"name\":\"desktop\",\"description\":\"Manage the desktop itself: status, start, stop, restart, show/hide its window on the user's screen (it keeps working while hidden), handover (ask the user to take over, e.g. to log in; pass a message), reclaim (take control back once the user says they are done) and preview (dock a live view next to the chat in Herdr).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[$manage]},\"message\":{\"type\":\"string\",\"description\":\"What the user should do, for handover.\"}},\"required\":[\"action\"]}}")
+    }
+    "[${std.text.join(list, ",")}]"
+}
+
+fn say(move text: str) -> blooddesk.mcp.Reply { blooddesk.mcp.Reply { text: move text, png: [], has_png: false } }
+
+fn Server.role(s: Server) -> blooddesk.roles.Role fails { blooddesk.sys.Fail } {
+    blooddesk.roles.role_for(s.cfg, s.client, s.forced_role)?
+}
+
+/// Drops the connection to a desktop that is gone.
+fn Server.forget(mut s: Server) needs { blooddesk.sys.Sys } {
+    if s.computer.is_empty() { return }
+    s.computer[0].s.close()
+    s.computer.clear()
+}
+
+/// Connects to the running desktop, starting one first when that is allowed.
+fn Server.attach(mut s: Server) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
+    let now = blooddesk.desk.state()
+    let same = match now { .Some(a) => !s.computer.is_empty() && a.instance == s.computer[0].instance, .None => false }
+    if same { return }
+    s.forget()
+    let st = match move now {
+        .Some(x) => x,
+        .None => {
+            if !s.role()?.allows("desktop.start") { fail blooddesk.sys.die("the agent desktop is not running and your role may not start it; ask the user to start it") }
+            let fresh = blooddesk.desk.start(s.cfg)?
+            s.started = true
+            if !blooddesk.herdr.open_preview(s.cfg).is_some() && !s.cfg.flag("start_hidden") { blooddesk.desk.show(s.cfg) catch { _ => {} } }
+            fresh
+        }
+    }
+    s.computer.push(blooddesk.computer.Computer.open(st.instance, st.socket, s.cfg.clone())?)
+}
+
+fn in_control() needs { std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    if blooddesk.desk.user_in_control() {
+        fail blooddesk.sys.die("the user has taken over the desktop. Wait, or ask them to hand control back (`blooddesk release`, or 't' in the preview).")
+    }
+}
+
+fn Server.actions(mut s: Server, move steps: Vec<blooddesk.mcp.Args>, picture: bool) -> blooddesk.mcp.Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
+    let role = s.role()?
+    let inputs = false
+    for a in steps {
+        role.check("computer", a.action, "")?
+        if !blooddesk.mcp.looks(a.action) { inputs = true }
+    }
+    blooddesk.desk.note_activity(steps[steps.len() - 1].action)
+    if inputs { in_control()? }
+    s.attach()?
+    s.computer[0].cfg = s.cfg.clone()
+    blooddesk.mcp.run(mut s.computer[0], steps, picture)?
+}
+
+fn Server.open(mut s: Server, args: std.json.Cursor) -> blooddesk.mcp.Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
+    let url = args.str_or("url", "") catch { _ => "" }
+    let command = args.str_or("command", "") catch { _ => "" }
+    if url.is_empty() && command.is_empty() { fail blooddesk.sys.die("open needs url or command") }
+    let role = s.role()?
+    if url.is_empty() { role.check("open", "command", command)? } else {
+        role.check("open", "url", url)?
+        command = blooddesk.apps.url_command(s.cfg, url)?
+    }
+    blooddesk.desk.note_activity("open")
+    in_control()?
+    s.attach()?
+    command = blooddesk.apps.isolate(s.cfg, command)
+    let limit = s.cfg.int("open_wait_ms")
+    launched(mut s.computer[0], command, limit, !url.is_empty())?
+}
+
+/// Starts `command`, waits up to `limit` ms for its window and takes a picture.
+fn launched(mut c: blooddesk.computer.Computer, command: str, limit: u64, page: bool) -> blooddesk.mcp.Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
+    c.wake(true)?
+    let before: Vec<str> = []
+    for w in move blooddesk.hypr.windows(c.instance)? { before.push("${w.id} ${w.title}") }
+    c.remember()?
+    let sent = std.sys.Clock.now()
+    blooddesk.apps.launch(c.instance, command)?
+    // A running browser opens a tab instead of a window; its title changes then.
+    let appeared = false
+    while !appeared && std.sys.Clock.now() - sent < blooddesk.sys.ms(limit) {
+        for w in move blooddesk.hypr.windows(c.instance)? { if !before.contains("${w.id} ${w.title}") { appeared = true } }
+        if !appeared { c.s.pump(5)? }
+    }
+    let reply = say("Launched: $command")
+    if appeared {
+        let ms = (std.sys.Clock.now() - sent) / 1000000
+        // Windows appear before their content; pages load in several steps.
+        let o = c.rest(std.sys.Clock.now(), .None, if page { 500 } else { 80 })?
+        reply.text.push(". Its window appeared after $ms ms.${if o.moving { " It is still drawing." } else { "" }}")
+    } else {
+        c.look()?
+        reply.text.push(". No new window appeared within $limit ms; it may still be starting.")
+    }
+    c.picture(mut reply.png)?
+    reply.has_png = true
+    reply
+}
+
+fn whole(args: std.json.Cursor, key: str) -> Option<i64> {
+    match args.opt_f64(key) catch { _ => .None } { .Some(v) => .Some(v.to_i64()), .None => .None }
+}
+
+fn Server.windows(mut s: Server, args: std.json.Cursor) -> blooddesk.mcp.Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
+    let action = args.str_or("action", "list") catch { _ => "list" }
+    s.role()?.check("windows", action, "")?
+    if action != "list" { in_control()? }
+    s.attach()?
+    if action == "list" {
+        let list = blooddesk.hypr.windows(s.computer[0].instance)?
+        return say(blooddesk.apps.listing(list, s.computer[0].width, s.computer[0].height))
+    }
+    blooddesk.desk.note_activity("windows")
+    arranged(mut s.computer[0], action, args)?
+}
+
+/// Arranges one window and takes a picture.
+fn arranged(mut c: blooddesk.computer.Computer, action: str, args: std.json.Cursor) -> blooddesk.mcp.Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
+    c.wake(true)?
+    c.remember()?
+    let sent = std.sys.Clock.now()
+    let place = blooddesk.apps.Place { x: whole(args, "x"), y: whole(args, "y"), width: whole(args, "width"), height: whole(args, "height") }
+    let w = blooddesk.apps.arrange(c.instance, action, args.str_or("window", "") catch { _ => "" }, place, (c.width, c.height))?
+    let o = c.settle(sent, .None)?
+    let reply = say("$action: ${if w.title.is_empty() { w.class } else { w.title }}.${o.text()}")
+    c.picture(mut reply.png)?
+    reply.has_png = true
+    reply
+}
+
+fn Server.desktop(mut s: Server, args: std.json.Cursor) -> blooddesk.mcp.Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
+    let action = args.str_or("action", "status") catch { _ => "status" }
+    s.role()?.check("desktop", action, "")?
+    match action {
+        "status" => {
+            let .Some(st) = blooddesk.desk.state() else { return say("The agent desktop is not running.") }
+            s.attach()?
+            let size = "${s.computer[0].width}x${s.computer[0].height}"
+            let where = if blooddesk.desk.window(st)?.is_some() { "visible on the user's screen" } else { "hidden (still running)" }
+            let who = if blooddesk.desk.user_in_control() { "the USER has control" } else { "you have control" }
+            return say("Running, $size, $where, $who.")
+        }
+        "stop" => {
+            s.forget()
+            blooddesk.desk.stop()
+            return say("Stopped the agent desktop.")
+        }
+        "restart" => {
+            s.forget()
+            blooddesk.desk.stop()
+            let _ = blooddesk.desk.start(s.cfg)?
+            s.started = true
+            if !s.cfg.flag("start_hidden") { blooddesk.desk.show(s.cfg)? }
+            return say("Restarted the agent desktop.")
+        }
+        "preview" => return say(match blooddesk.herdr.open_preview(s.cfg) {
+            .Some(pane) => "Preview docked in Herdr pane $pane.",
+            .None => "No preview: this session does not run inside Herdr (or preview is off).",
+        }),
+        "start" => s.attach()?,
+        "show" => {
+            s.attach()?
+            blooddesk.desk.show(s.cfg)?
+        }
+        "hide" => blooddesk.desk.hide()?,
+        "handover" => {
+            s.attach()?
+            blooddesk.desk.give_to_user(s.cfg)?
+            let label = s.cfg.text("label")
+            let note = args.str_or("message", "") catch { _ => "" }
+            if note.is_empty() { note = "${if label.is_empty() { "The agent" } else { label }} needs you on its desktop." }
+            if s.cfg.flag("notify_handover") {
+                let _ = blooddesk.shell.run(["notify-send", "-a", "blooddesk", "-u", "critical", "--", "Your turn on the agent desktop", note.clone()], 5)
+            }
+            return say("Handed control to the user and showed the desktop. Your input is blocked until they hand it back. They were told: $note")
+        }
+        "reclaim" => {
+            blooddesk.desk.give_to_agent(s.cfg)?
+            s.attach()?
+            let reply = say("You have control of the desktop again.")
+            s.computer[0].look()?
+            s.computer[0].picture(mut reply.png)?
+            reply.has_png = true
+            return reply
+        }
+        _ => fail blooddesk.sys.die("unknown desktop action '$action'"),
+    }
+    say("Done: $action.")
+}
+
+fn Server.call(mut s: Server, name: str, args: std.json.Cursor) -> blooddesk.mcp.Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { blooddesk.sys.Fail } {
+    match name {
+        "computer" => {
+            let a = blooddesk.mcp.Args.read(args)?
+            let picture = a.picture && a.action != "cursor_position"
+            s.actions([move a], picture)?
+        }
+        "batch" => {
+            let steps: Vec<blooddesk.mcp.Args> = []
+            let picture = args.bool_or("screenshot", true) catch { _ => true }
+            let list = args.field("steps") catch { _ => fail blooddesk.sys.die("batch needs steps") }
+            while (list.next_elem() catch { _ => fail blooddesk.sys.die("steps must be a list") }) is .Some(x) { steps.push(blooddesk.mcp.Args.read(x)?) }
+            if steps.is_empty() { fail blooddesk.sys.die("batch needs at least one step") }
+            s.actions(move steps, picture)?
+        }
+        "open" => s.open(args)?,
+        "windows" => s.windows(args)?,
+        "desktop" => s.desktop(args)?,
+        _ => fail blooddesk.sys.die("unknown tool '$name'"),
+    }
+}
+
+/// Remembers which agents connected, for `blooddesk agents`.
+fn Server.remember_client(s: Server, version: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = "${blooddesk.config.data_dir()}/agents.json"
+    let old = std.json.Value.parse(std.sys.Fs.read_text(path) catch { _ => "{}" }) catch { _ => std.json.object().finish() }
+    let entry = std.json.object()
+    entry.push("version", std.json.Value.Str(version.clone()))
+    entry.push("last_seen", std.json.Value.from_f64(blooddesk.desk.wall()))
+    let all = blooddesk.config.with(old, if s.client.is_empty() { "(unnamed)" } else { s.client }, .Some(entry.finish()))
+    std.sys.Fs.make_dir_all(blooddesk.config.data_dir()) catch { _ => {} }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(all.encode())) catch { _ => {} }
+}
+
+fn Server.instructions(s: Server) -> str {
+    let role = s.role() catch { e => return "$INSTRUCTIONS\nNo tool will work right now: ${e.msg}\n" }
+    let denied: Vec<str> = []
+    for p in blooddesk.roles.PERMISSIONS { if !role.allows(p.0) { denied.push(p.1.clone()) } }
+    if denied.is_empty() && role.urls is .None && role.commands is .None { return INSTRUCTIONS.clone() }
+    "$INSTRUCTIONS\nYour role on this desktop is '${role.name}'. You may: ${role.summary()}. Not allowed: ${if denied.is_empty() { "nothing" } else { std.text.join(denied, ", ") }}. Tools and actions outside your role are not offered. If a task needs one, tell the user instead of working around it.\n"
+}
+
+/// Settings and roles are read again for every call, so changes reach running sessions.
+fn Server.reload(mut s: Server) needs { std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    s.cfg = blooddesk.config.load()?
+    let role = s.role()?
+    let now = "${role.name}|${role.summary()}"
+    if !s.listed.is_empty() && s.listed != now {
+        s.listed = now
+        s.out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n")
+    }
+}
+
+/// Answers one message. Everything to send is appended to `s.out`.
+fn Server.handle(mut s: Server, line: [u8]) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.json.Bad } {
+    let m = std.json.Cursor.new(line)
+    // Notifications need no answer.
+    let .Some(id_at) = m.get_field("id")? else { return }
+    let id = id_at.raw()?
+    let method = m.str_or("method", "")?
+    let result = match method {
+        "initialize" => {
+            let version = "2025-06-18"
+            if m.get_field("params")? is .Some(p) {
+                version = p.str_or("protocolVersion", version)?
+                if p.get_field("clientInfo")? is .Some(info) {
+                    s.client = info.str_or("name", "")?
+                    s.remember_client(info.str_or("version", "")?)
+                }
+            }
+            "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{\"listChanged\":true}},\"serverInfo\":{\"name\":\"blooddesk\",\"version\":\"${blooddesk.VERSION}\"},\"instructions\":${std.json.encode(s.instructions())}}"
+        }
+        "ping" => "{}",
+        "tools/list" => {
+            let list = try {
+                s.cfg = blooddesk.config.load()?
+                let role = s.role()?
+                s.listed = "${role.name}|${role.summary()}"
+                tools(role)
+            } catch { _ => "[]" }
+            "{\"tools\":$list}"
+        }
+        "tools/call" => {
+            let p = m.field("params")?
+            let name = p.str_or("name", "")?
+            let empty = std.json.Cursor.new("{}")
+            let args = p.get_field("arguments")? ?? empty
+            let ok = true
+            let reply = try {
+                s.reload()?
+                s.call(name, args)?
+            } catch { e => {
+                ok = false
+                // Reconnect next time: the desktop may be gone or restarted.
+                if e.msg.contains("connection") || e.msg.contains("does not answer") || e.msg.contains("protocol error") { s.forget() }
+                say("Error: ${e.msg}")
+            } }
+            blooddesk.mcp.write_reply(id, reply, !ok, mut s.out)
+            return
+        }
+        _ => {
+            s.out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+            s.out.push_bytes(id)
+            s.out.push_str(",\"error\":{\"code\":-32601,\"message\":${std.json.encode("Method not found: $method")}}}\n")
+            return
+        }
+    }
+    s.out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    s.out.push_bytes(id)
+    s.out.push_str(",\"result\":$result}\n")
+}
+
+/// Runs until the agent closes stdin.
+pub fn serve(role: str) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cfg = blooddesk.config.load() catch { e => {
+        std.sys.Stdio.eprintln("blooddesk: ${e.msg}")
+        blooddesk.config.Settings.default()
+    } }
+    let s = Server { computer: [], cfg: move cfg, client: "", forced_role: role.clone(), listed: "", started: false, out: [] }
+    let input = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(65536, 0)
+    let answered = std.sys.Clock.now()
+    let looks: u64 = 0
+    let checked = answered
+    while true {
+        let desk = if s.computer.is_empty() { -1 } else { s.computer[0].s.c.fd }
+        let since = (std.sys.Clock.now() - answered) / 1000000
+        // After a call, look now and then whether the screen moves on by itself.
+        let next = if looks < 5 && desk >= 0 { 250u64 << looks } else { 30000 }
+        let ready = blooddesk.sys.either(0, desk, (if next > since { next - since } else { 0 }).to_i32())
+        if ready.1 && !upkeep(mut s.computer[0], .Read) { s.forget() }
+        if ready.0 {
+            let n = blooddesk.sys.Sys.read(0, mut chunk)
+            if n <= 0 { break }
+            input.push_bytes(chunk.view_of()[0..n.to_u64()])
+            let from: u64 = 0
+            while newline(input, from) is .Some(end) {
+                s.handle(input.view_range(from, end)) catch { _ => {} }
+                from = end + 1
+                if !s.out.is_empty() && !blooddesk.sys.write_all(1, s.out, 60000) { break }
+                s.out.clear()
+            }
+            input.consume(from)
+            answered = std.sys.Clock.now()
+            looks = 0
+            continue
+        }
+        let t = std.sys.Clock.now()
+        if looks < 5 && desk >= 0 && (t - answered) / 1000000 >= next {
+            looks += 1
+            if !upkeep(mut s.computer[0], if looks == 3 { .Rest } else { .Look }) { s.forget() }
+        }
+        if t - checked > blooddesk.sys.ms(30000) {
+            checked = t
+            s.stop_when_idle()
+        }
+    }
+    s.forget()
+    if s.started && s.cfg.flag("stop_on_exit") && !blooddesk.desk.user_in_control() { let _ = blooddesk.desk.stop() }
+}
+
+enum Upkeep { Read, Look, Rest }
+
+/// Work on the connection between calls. False when the desktop is gone.
+fn upkeep(mut c: blooddesk.computer.Computer, what: Upkeep) -> bool needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } {
+    try {
+        match what {
+            .Read => { c.s.pump(0)? }
+            .Look => { c.watch_drift()? }
+            .Rest => {
+                c.watch_drift()?
+                c.wake(false)?
+            }
+        }
+        true
+    } catch { _ => false }
+}
+
+fn newline(b: std.bytes.Bytes, from: u64) -> Option<u64> {
+    for i in from..b.len() { if b.byte(i) == '\n' { return .Some(i) } }
+    .None
+}
+
+fn Server.stop_when_idle(mut s: Server) needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let minutes = s.cfg.int("idle_stop_minutes")
+    let .Some(st) = blooddesk.desk.state() else { return }
+    if minutes == 0 || blooddesk.desk.user_in_control() || blooddesk.desk.idle_seconds(st) < (minutes * 60).to_f64() { return }
+    s.forget()
+    let _ = blooddesk.desk.stop()
+}

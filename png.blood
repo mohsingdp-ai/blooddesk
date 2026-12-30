@@ -1,0 +1,80 @@
+/// A PNG writer tuned for screenshots: rows equal to the one above become zeros, the rest stay
+/// raw, and everything goes through the fastest zlib level.
+namespace blooddesk.png
+
+pub struct Encoder {
+    rows: Vec<u8>
+    scratch: std.compress.deflate.CompressScratch
+    body: Vec<u8>
+    zeros: Vec<u8>
+}
+
+pub fn Encoder.new() -> Encoder {
+    Encoder { rows: [], scratch: std.compress.deflate.CompressScratch.new(), body: [], zeros: [] }
+}
+
+/// Encodes a frame as an opaque 8-bit RGB PNG into `out`.
+pub fn Encoder.encode(mut e: Encoder, f: blooddesk.frame.Frame, mut out: Vec<u8>) {
+    let stride = f.width * 3 + 1
+    let src: [u8] = f.px
+    // Rows are written 32 bytes at a time, so leave room after the last one.
+    e.rows.resize_u8(stride * f.height + 32, 0)
+    e.zeros.resize_u8(stride, 0)
+    let raw = f.width * 4
+    for y in 0..f.height {
+        let row = src[y * raw..(y + 1) * raw]
+        let at = y * stride
+        if y > 0 && row == src[(y - 1) * raw..y * raw] {
+            e.rows[at] = 2
+            let zeros: [u8] = e.zeros
+            e.rows.copy_from_slice(at + 1, zeros, 0, stride - 1)
+        } else {
+            e.rows[at] = 0
+            pack_rgb(row, mut e.rows.items.slice_mut(at + 1, at + stride + 32))
+        }
+    }
+    e.body.clear()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+        e.rows.view_of()[0..stride * f.height], 1, mut e.scratch, mut e.body)
+    out.clear()
+    out.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    let head: Vec<u8> = []
+    head.push_u32_be(f.width.to_u32())
+    head.push_u32_be(f.height.to_u32())
+    head.push_bytes([8, 2, 0, 0, 0])
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", e.body)
+    chunk(mut out, "IEND", [])
+}
+
+fn chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let from = out.len()
+    out.push_str(kind)
+    out.push_bytes(data)
+    let sum = std.hash.crc32(out.view_of()[from..out.len()])
+    out.push_u32_be(sum)
+}
+
+/// B, G, R, X to R, G, B. `dst` has at least 32 spare bytes after the last pixel.
+fn pack_rgb(src: [u8], mut dst: [u8]) {
+    let order_bytes: [u8; 32] = [
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 255, 255, 255, 255,
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 255, 255, 255, 255,
+    ]
+    let order = std.simd.u8x16.load(order_bytes, 0)
+    let i: u64 = 0
+    let o: u64 = 0
+    while i + 16 <= src.len() {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, i), order), mut dst, o)
+        i += 16
+        o += 12
+    }
+    while i + 4 <= src.len() {
+        dst[o] = src[i + 2]
+        dst[o + 1] = src[i + 1]
+        dst[o + 2] = src[i]
+        i += 4
+        o += 3
+    }
+}

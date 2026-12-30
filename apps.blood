@@ -1,0 +1,106 @@
+/// Starting programs on the desktop and arranging their windows.
+namespace blooddesk.apps
+
+const CHROMIUM: [str; 5] = ["chromium", "google-chrome-stable", "google-chrome", "brave", "brave-browser"]
+
+pub fn browser(cfg: blooddesk.config.Settings) -> str needs { std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    if !cfg.text("browser").is_empty() { return cfg.text("browser") }
+    for b in CHROMIUM { if blooddesk.shell.find(b).is_some() { return b.clone() } }
+    if blooddesk.shell.find("firefox").is_some() { return "firefox" }
+    fail blooddesk.sys.die("no browser found; set \"browser\" with `blooddesk config set browser NAME`")
+}
+
+/// The command line that opens a URL in the desktop's own browser.
+pub fn url_command(cfg: blooddesk.config.Settings, url: str) -> str needs { std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let argv: Vec<str> = [browser(cfg)?]
+    for a in cfg.list("browser_args") { argv.push(a.clone()) }
+    // A URL that starts with a dash would be read as an option.
+    if url.starts_with("-") { fail blooddesk.sys.die("not a URL: $url") }
+    argv.push(url.clone())
+    blooddesk.shell.quote_all(argv)
+}
+
+/// Gives browsers a profile of their own, so they never attach to the user's running one.
+pub fn isolate(cfg: blooddesk.config.Settings, command: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let argv = blooddesk.shell.split(command) catch { _ => return command.clone() }
+    if argv.is_empty() { return command.clone() }
+    let name = std.path.file_name(argv[0]) catch { _ => return command.clone() }
+    let profile = "${blooddesk.config.data_dir()}/profiles/$name"
+    let extra: Vec<str> = []
+    let chromium = false
+    for c in CHROMIUM { if c == name { chromium = true } }
+    if chromium {
+        for a in argv { if a.starts_with("--user-data-dir") { return command.clone() } }
+        extra = ["--user-data-dir=$profile", "--no-first-run", "--no-default-browser-check", "--ozone-platform=wayland", "--hide-crash-restore-bubble"]
+        // The private D-Bus has a locked keyring, which Chromium would wait for.
+        if blooddesk.desk.isolated(cfg) && !cfg.flag("browser_keyring") { extra.push("--password-store=basic") }
+    } else if name == "firefox" && !argv.contains("--profile") && !argv.contains("-profile") {
+        std.sys.Fs.make_dir_all(profile) catch { _ => {} }
+        extra = ["--no-remote", "--profile", move profile]
+    } else { return command.clone() }
+    let all: Vec<str> = [argv[0].clone()]
+    for a in extra { all.push(a.clone()) }
+    for i in 1..argv.len() { all.push(argv[i].clone()) }
+    blooddesk.shell.quote_all(all)
+}
+
+pub fn launch(instance: str, command: str) needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    blooddesk.hypr.dispatch(instance, "hl.dsp.exec_cmd(${blooddesk.hypr.lua(command)})")?
+}
+
+/// The window list as JSON for the agent.
+pub fn listing(windows: Vec<blooddesk.hypr.Window>, width: u64, height: u64) -> str {
+    let out = "{\"screen\": [$width, $height], \"windows\": ["
+    for i in 0..windows.len() {
+        let w = windows[i]
+        out.push(if i > 0 { ",\n " } else { "\n " })
+        out.push("{\"id\": ${std.json.encode(w.id)}, \"class\": ${std.json.encode(w.class)}, \"title\": ${std.json.encode(w.title)}, \"x\": ${w.x}, \"y\": ${w.y}, \"width\": ${w.width}, \"height\": ${w.height}, \"floating\": ${w.floating}, \"fullscreen\": ${w.fullscreen}, \"focused\": ${w.recent == 0}}")
+    }
+    out.push("\n]}")
+    out
+}
+
+/// The window with this id, or the most recent one whose title or class contains `query`. The
+/// focused one for an empty query.
+pub fn pick(windows: Vec<blooddesk.hypr.Window>, query: str) -> blooddesk.hypr.Window fails { blooddesk.sys.Fail } {
+    let q = std.text.ascii_lower_str(query)
+    for w in windows { if w.id == query { return w.clone() } }
+    for w in windows {
+        if q.is_empty() || std.text.ascii_lower_str(w.title).contains(q) || std.text.ascii_lower_str(w.class).contains(q) { return w.clone() }
+    }
+    if windows.is_empty() { fail blooddesk.sys.die("no windows are open on the agent desktop") }
+    fail blooddesk.sys.die("no window matches '$query'")
+}
+
+/// Where a window should go. Missing numbers fail the actions that need them.
+pub struct Place { x: Option<i64>, y: Option<i64>, width: Option<i64>, height: Option<i64> }
+
+/// Arranges one window and returns it as it was.
+pub fn arrange(instance: str, action: str, query: str, place: Place, screen: (u64, u64)) -> blooddesk.hypr.Window needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    let w = pick(blooddesk.hypr.windows(instance)?, query)?
+    let sel = "window = ${blooddesk.hypr.lua("address:${w.id}")}"
+    let floats = action == "move" || action == "resize" || action == "maximize" || action == "center"
+    if floats && !w.floating { blooddesk.hypr.dispatch(instance, "hl.dsp.window.float({ $sel, action = \"enable\" })")? }
+    match action {
+        "focus" => blooddesk.hypr.dispatch(instance, "hl.dsp.focus({ $sel })")?,
+        "move" => {
+            let (.Some(x), .Some(y)) = (place.x, place.y) else { fail blooddesk.sys.die("move needs x and y") }
+            blooddesk.hypr.dispatch(instance, "hl.dsp.window.move({ $sel, x = $x, y = $y })")?
+        }
+        // Hyprland resizes floating windows around their centre, so put the corner back.
+        "resize" => {
+            let (.Some(width), .Some(height)) = (place.width, place.height) else { fail blooddesk.sys.die("resize needs width and height") }
+            blooddesk.hypr.dispatch(instance, "hl.dsp.window.resize({ $sel, x = $width, y = $height })")?
+            blooddesk.hypr.dispatch(instance, "hl.dsp.window.move({ $sel, x = ${w.x}, y = ${w.y} })")?
+        }
+        "maximize" => {
+            blooddesk.hypr.dispatch(instance, "hl.dsp.window.resize({ $sel, x = ${screen.0}, y = ${screen.1} })")?
+            blooddesk.hypr.dispatch(instance, "hl.dsp.window.move({ $sel, x = 0, y = 0 })")?
+        }
+        "center" => blooddesk.hypr.dispatch(instance, "hl.dsp.window.center({ $sel })")?,
+        "fullscreen" => blooddesk.hypr.dispatch(instance, "hl.dsp.window.fullscreen({ $sel, mode = \"fullscreen\", action = \"toggle\" })")?,
+        "close" => blooddesk.hypr.dispatch(instance, "hl.dsp.window.close({ $sel })")?,
+        _ => fail blooddesk.sys.die("unknown window action '$action'"),
+    }
+    w
+}

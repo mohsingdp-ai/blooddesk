@@ -1,0 +1,136 @@
+/// The few libc calls the tool needs that Blood's std does not wrap: passing file descriptors over
+/// a Unix socket, anonymous shared files, and polling two sockets at once.
+namespace blooddesk.sys
+
+/// Every failure the tool reports, as a sentence for the agent or the user.
+@derive(Eq, Show)
+pub struct Fail { msg: str }
+
+pub fn die(move msg: str) -> Fail { Fail { msg: move msg } }
+
+@repr(C)
+@derive(Copy)
+pub struct SockAddrUn { family: u16, path: [u8; 108] }
+
+@repr(C)
+@derive(Copy)
+pub struct PollFd2 { fd0: i32, ev0: i16, re0: i16, fd1: i32, ev1: i16, re1: i16 }
+
+/// `struct udmabuf_create`: turns a sealed shared file into a graphics buffer.
+@repr(C)
+@derive(Copy)
+pub struct UdmabufCreate { memfd: u32, flags: u32, offset: u64, size: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct DmabufSync { flags: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct PipeFds { read: i32, write: i32 }
+
+pub extern service Sys {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 = "socket"
+    fn connect(fd: i32, addr: SockAddrUn, len: u32) -> i32 = "connect"
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 = "send"
+    fn sendmsg(fd: i32, msg: u64, flags: i32) -> i64 = "sendmsg"
+    fn recvmsg(fd: i32, msg: u64, flags: i32) -> i64 = "recvmsg"
+    fn poll(mut fds: PollFd2, n: u64, timeout_ms: i32) -> i32 = "poll"
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+    fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate"
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap"
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
+    fn ioctl_create(fd: i32, request: u64, ...arg: UdmabufCreate) -> i32 = "ioctl"
+    fn ioctl_sync(fd: i32, request: u64, ...arg: DmabufSync) -> i32 = "ioctl"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn close(fd: i32) -> i32 = "close"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 = "write"
+    fn pipe2(mut fds: PipeFds, flags: i32) -> i32 = "pipe2"
+    fn pread(fd: i32, mut buf: [u8], off: i64) -> i64 = "pread"
+}
+
+/// Connects to a Unix stream socket by path.
+pub fn dial(path: str) -> i32 needs { Sys } fails { Fail } {
+    let addr = SockAddrUn { family: 1, path: [0; 108] }
+    if path.len() > 107 { fail die("socket path too long: $path") }
+    for i in 0..path.len() { addr.path[i] = path.byte(i) }
+    let fd = Sys.socket(1, 1 | 0x80000, 0)
+    if fd < 0 { fail die("cannot create a socket") }
+    if Sys.connect(fd, addr, 110) < 0 {
+        let _ = Sys.close(fd)
+        fail die("cannot connect to $path")
+    }
+    fd
+}
+
+/// Waits until `fd` is readable. False on timeout.
+pub fn readable(fd: i32, timeout_ms: i32) -> bool needs { Sys } {
+    let p = PollFd2 { fd0: fd, ev0: 1, re0: 0, fd1: -1, ev1: 0, re1: 0 }
+    Sys.poll(mut p, 1, timeout_ms) > 0
+}
+
+/// Waits until either descriptor is readable or closed: which ones are.
+pub fn either(a: i32, b: i32, timeout_ms: i32) -> (bool, bool) needs { Sys } {
+    let p = PollFd2 { fd0: a, ev0: 1, re0: 0, fd1: b, ev1: 1, re1: 0 }
+    if Sys.poll(mut p, 2, timeout_ms) <= 0 { return (false, false) }
+    (p.re0 != 0, p.re1 != 0)
+}
+
+/// Writes everything, or fails when the reader is gone or stalls for `stall_ms`.
+pub fn write_all(fd: i32, bytes: [u8], stall_ms: i32) -> bool needs { Sys } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let p = PollFd2 { fd0: fd, ev0: 4, re0: 0, fd1: -1, ev1: 0, re1: 0 }
+        if Sys.poll(mut p, 1, stall_ms) <= 0 { return false }
+        let end = std.num.min(bytes.len(), at + 4096)
+        let n = Sys.write(fd, bytes[at..end])
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Reads until end of file, `limit` bytes, or a `stall_ms` gap.
+pub fn read_all(fd: i32, limit: u64, stall_ms: i32) -> Vec<u8> needs { Sys } {
+    let out: Vec<u8> = []
+    let chunk: Vec<u8> = Vec.filled(65536, 0)
+    while out.len() < limit && readable(fd, stall_ms) {
+        let n = Sys.read(fd, mut chunk)
+        if n <= 0 { break }
+        out.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+    out
+}
+
+/// An anonymous shared file of `len` zero bytes.
+pub fn shared_file(len: u64) -> i32 needs { Sys } fails { Fail } {
+    let fd = Sys.memfd_create(c"blooddesk", 1)
+    if fd < 0 || Sys.ftruncate(fd, len.to_i64()) < 0 { fail die("cannot create shared memory") }
+    fd
+}
+
+pub fn ms(n: u64) -> u64 { n * 1000000 }
+
+/// A shared file of `len` bytes (rounded up to pages) that the graphics card can draw into, as
+/// (file, graphics buffer). `.None` where the kernel or the permissions do not allow it.
+pub fn graphics_file(len: u64) -> Option<(i32, i32)> needs { Sys } {
+    let device = Sys.open(c"/dev/udmabuf", 0x80002)
+    if device < 0 { return .None }
+    let size = (len + 4095) / 4096 * 4096
+    let file = Sys.memfd_create(c"blooddesk", 3)
+    let buffer: i32 = -1
+    // The kernel insists that the file cannot shrink: F_ADD_SEALS with F_SEAL_SHRINK.
+    if file >= 0 && Sys.ftruncate(file, size.to_i64()) == 0 && Sys.fcntl(file, 1033, 2) == 0 {
+        buffer = Sys.ioctl_create(device, 0x40187542, UdmabufCreate { memfd: file.to_u32(), flags: 1, offset: 0, size })
+    }
+    let _ = Sys.close(device)
+    if buffer < 0 {
+        if file >= 0 { let _ = Sys.close(file) }
+        return .None
+    }
+    .Some((file, buffer))
+}

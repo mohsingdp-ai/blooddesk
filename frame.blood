@@ -1,0 +1,152 @@
+/// Captured pictures, and what changed between two of them.
+namespace blooddesk.frame
+
+/// Rows of B, G, R, X bytes without padding.
+pub struct Frame { width: u64 = 0, height: u64 = 0, px: Vec<u8> }
+
+pub fn Frame.empty() -> Frame { Frame { px: [] } }
+
+/// The changed pixels: how many, the box around them, and the largest change of one colour value.
+@derive(Copy, Eq, Show)
+pub struct Change { count: u64 = 0, x0: u64 = 0, y0: u64 = 0, x1: u64 = 0, y1: u64 = 0, peak: u64 = 0 }
+
+pub fn compare(a: Frame, b: Frame) -> Change {
+    if a.width != b.width || a.height != b.height {
+        return Change { count: b.width * b.height, x0: 0, y0: 0, x1: b.width, y1: b.height, peak: 255 }
+    }
+    let x: [u8] = a.px
+    let y: [u8] = b.px
+    let row = a.width * 4
+    let c = Change { x0: a.width, y0: a.height }
+    for r in 0..a.height {
+        let p = x[r * row..(r + 1) * row]
+        let q = y[r * row..(r + 1) * row]
+        if p == q { continue }
+        let any = false
+        for i in 0..a.width {
+            let at = i * 4
+            let d = std.num.max(std.num.max(gap(p[at], q[at]), gap(p[at + 1], q[at + 1])), gap(p[at + 2], q[at + 2]))
+            if d == 0 { continue }
+            any = true
+            c.count += 1
+            c.x0 = std.num.min(c.x0, i)
+            c.x1 = std.num.max(c.x1, i + 1)
+            c.peak = std.num.max(c.peak, d)
+        }
+        if any {
+            c.y0 = std.num.min(c.y0, r)
+            c.y1 = r + 1
+        }
+    }
+    if c.count == 0 { Change {} } else { c }
+}
+
+fn gap(a: u8, b: u8) -> u64 { if a > b { (a - b).to_u64() } else { (b - a).to_u64() } }
+
+/// Nothing, or only a text caret that blinked.
+pub fn Change.trivial(c: Change) -> bool { c.count == 0 || (c.x1 - c.x0 <= 3 && c.y1 - c.y0 <= 48) }
+
+/// Whether everything that changed sits in one small area around (x, y), as a hovered or pressed
+/// button does. Changes with a clear gap between them are separate areas.
+pub fn only_around(a: Frame, b: Frame, x: i64, y: i64) -> bool {
+    let c = compare(a, b)
+    if c.x1 - c.x0 > 400 || c.y1 - c.y0 > 120 { return false }
+    if x + 8 < c.x0.to_i64() || x > c.x1.to_i64() + 8 || y + 8 < c.y0.to_i64() || y > c.y1.to_i64() + 8 { return false }
+    let wide: Vec<bool> = Vec.filled(c.x1 - c.x0, false)
+    let high: Vec<bool> = Vec.filled(c.y1 - c.y0, false)
+    for r in c.y0..c.y1 {
+        for i in c.x0..c.x1 {
+            let at = (r * a.width + i) * 4
+            if a.px[at] != b.px[at] || a.px[at + 1] != b.px[at + 1] || a.px[at + 2] != b.px[at + 2] {
+                wide[i - c.x0] = true
+                high[r - c.y0] = true
+            }
+        }
+    }
+    !gapped(wide) && !gapped(high)
+}
+
+/// Whether more than 16 unset values lie between two set ones.
+fn gapped(v: [bool]) -> bool {
+    let run: u64 = 0
+    for set in v {
+        if set && run > 16 { return true }
+        run = if set { 0 } else { run + 1 }
+    }
+    false
+}
+
+test "a pressed button is one area, a label that changes beside it is not" {
+    let button: Vec<(u64, u64, u8)> = []
+    for x in 5..40u64 { button.push((x, 5, 90)) }
+    assert only_around(dotted([]), dotted(button), 20, 10)
+    assert !only_around(dotted([]), dotted(button), 80, 10)
+    button.push((70, 8, 90))
+    assert !only_around(dotted([]), dotted(button), 20, 10)
+}
+
+fn dotted(points: [(u64, u64, u8)]) -> Frame {
+    let f = Frame { width: 100, height: 60, px: Vec.filled(24000, 10) }
+    for p in points { f.px[(p.1 * 100 + p.0) * 4 + 1] = p.2 }
+    f
+}
+
+test "compare reports the box, the count and the largest step" {
+    let c = compare(dotted([]), dotted([(7, 3, 14), (40, 50, 250)]))
+    assert c == Change { count: 2, x0: 7, y0: 3, x1: 41, y1: 51, peak: 240 }
+    assert compare(dotted([(1, 1, 9)]), dotted([(1, 1, 9)])) == Change {}
+}
+
+test "a blinking caret is not a change, a typed full stop beside it is" {
+    let caret: Vec<(u64, u64, u8)> = []
+    for y in 10..30u64 { caret.push((20, y, 200)) }
+    assert compare(dotted([]), dotted(caret)).trivial()
+    caret.push((26, 29, 200))
+    assert !compare(dotted([]), dotted(caret)).trivial()
+}
+
+/// The box [x0, x1) x [y0, y1) enlarged up to four times to fill the frame's size, interpolating
+/// between pixels.
+pub fn magnify(f: Frame, x0: u64, y0: u64, x1: u64, y1: u64) -> Frame {
+    let w = x1 - x0
+    let h = y1 - y0
+    // Fixed point: 256 is a scale of one.
+    let scale = std.num.clamp(std.num.min(f.width * 256 / w, f.height * 256 / h), 256, 1024)
+    let out = Frame { width: std.num.max(1, w * scale / 256), height: std.num.max(1, h * scale / 256), px: [] }
+    out.px.resize_u8(out.width * out.height * 4, 255)
+    let src: [u8] = f.px
+    for y in 0..out.height {
+        let sy = sample(y, scale, h)
+        for x in 0..out.width {
+            let sx = sample(x, scale, w)
+            let a = ((y0 + sy.0) * f.width + x0 + sx.0) * 4
+            let b = ((y0 + sy.1) * f.width + x0 + sx.0) * 4
+            let step = (sx.1 - sx.0) * 4
+            for k in 0..3u64 {
+                let top = src[a + k].to_u64() * (256 - sx.2) + src[a + step + k].to_u64() * sx.2
+                let low = src[b + k].to_u64() * (256 - sx.2) + src[b + step + k].to_u64() * sx.2
+                out.px[(y * out.width + x) * 4 + k] = ((top * (256 - sy.2) + low * sy.2) / 65536).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// The two source positions an output position lies between, and the weight of the second.
+fn sample(at: u64, scale: u64, len: u64) -> (u64, u64, u64) {
+    let p = at * 65536 / scale
+    // Centre of the output pixel, minus half a source pixel.
+    let q = p + 32768 / scale
+    let c = if q > 128 { q - 128 } else { 0 }
+    let lo = std.num.min(c / 256, len - 1)
+    (lo, std.num.min(lo + 1, len - 1), if lo + 1 >= len { 0 } else { c % 256 })
+}
+
+test "magnify keeps the edges and enlarges at most four times" {
+    let f = dotted([(10, 10, 250), (11, 10, 250), (10, 11, 250), (11, 11, 250)])
+    let z = magnify(f, 10, 10, 12, 12)
+    assert z.width == 8 && z.height == 8
+    assert z.px[1] == 250 && z.px[(63) * 4 + 1] == 250
+    let whole = magnify(f, 0, 0, 100, 60)
+    assert whole.width == 100 && whole.px[(10 * 100 + 10) * 4 + 1] == 250 && whole.px[1] == 10
+}

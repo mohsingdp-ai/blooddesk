@@ -1,0 +1,424 @@
+/// Mouse, keyboard and screen of the agent desktop, and waiting for applications to react.
+namespace blooddesk.computer
+
+pub struct Computer {
+    instance: str
+    s: blooddesk.session.Session
+    width: u64
+    height: u64
+    cfg: blooddesk.config.Settings
+    /// The screen just before the current action.
+    before: blooddesk.frame.Frame
+    /// The newest capture, and the one before it.
+    now: blooddesk.frame.Frame
+    prev: blooddesk.frame.Frame
+    /// The last picture the agent got. `seen` is false once input followed it, `drifted` true once
+    /// the screen changed on its own since.
+    shown: blooddesk.frame.Frame
+    seen: bool
+    drifted: bool
+    /// Whether the desktop draws at full speed. It rests at 60 Hz between calls.
+    awake: bool
+    encoder: blooddesk.png.Encoder
+    tree_root: i64
+    tree: Vec<i64>
+    tree_at: u64
+}
+
+/// How the screen reacted to an action.
+pub struct Outcome {
+    changed: bool = false
+    /// Milliseconds from the input to the first change.
+    after_ms: u64 = 0
+    moving: bool = false
+    busy: bool = false
+}
+
+pub fn Outcome.text(o: Outcome) -> str {
+    if o.busy { return " The application is still busy; take another screenshot before relying on this one." }
+    if o.moving { return " The screen is still changing." }
+    if !o.changed { return " Nothing visible changed." }
+    " Screen changed after ${o.after_ms} ms."
+}
+
+pub fn Computer.open(instance: str, socket: str, move cfg: blooddesk.config.Settings) -> Computer needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
+    let s = blooddesk.session.Session.open("${blooddesk.hypr.runtime_root()}/$socket")?
+    let c = Computer {
+        instance: instance.clone(), s: move s, width: 0, height: 0, cfg: move cfg,
+        before: blooddesk.frame.Frame.empty(), now: blooddesk.frame.Frame.empty(),
+        prev: blooddesk.frame.Frame.empty(), shown: blooddesk.frame.Frame.empty(), seen: false, drifted: false,
+        awake: false,
+        encoder: blooddesk.png.Encoder.new(), tree_root: 0, tree: [], tree_at: 0,
+    }
+    c.look()?
+    c
+}
+
+/// Captures the screen into `now`.
+pub fn Computer.look(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    c.s.capture(.None, false, mut c.now)?
+    c.width = c.now.width
+    c.height = c.now.height
+}
+
+/// Remembers the screen as it is before an action.
+pub fn Computer.remember(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    c.s.capture(.None, false, mut c.before)?
+}
+
+/// Between calls: notes whether the screen moved on since the agent's last picture.
+pub fn Computer.watch_drift(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    if !c.seen || c.drifted { return }
+    c.look()?
+    let d = blooddesk.frame.compare(c.shown, c.now)
+    c.drifted = !d.trivial() && d.peak > FADE
+}
+
+/// Full drawing speed while the agent acts makes captures and reactions quick; at rest, 60 Hz keeps
+/// animations inside the desktop cheap.
+pub fn Computer.wake(mut c: Computer, on: bool) needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    if c.awake == on { return }
+    c.awake = on
+    let hz: u64 = if on { 960 } else { 60 }
+    blooddesk.hypr.eval(c.instance, blooddesk.hypr.screen_rule(c.width, c.height, hz))?
+}
+
+fn focused_pid(c: Computer) -> i64 needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    match blooddesk.hypr.active(c.instance)? { .Some(w) => w.pid, .None => 0 }
+}
+
+/// Whether the application behind `pid` still works on its input. Helper processes, such as a
+/// browser's page or a shell's command, only count during the first half second.
+fn Computer.busy(mut c: Computer, pid: i64, elapsed: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if pid <= 0 { return false }
+    if blooddesk.proc.working(pid) { return true }
+    if elapsed > blooddesk.sys.ms(500) { return false }
+    let t = std.sys.Clock.now()
+    if c.tree_root != pid || t - c.tree_at > blooddesk.sys.ms(2000) {
+        c.tree = blooddesk.proc.children(pid, 24)
+        c.tree_root = pid
+        c.tree_at = t
+    }
+    for p in c.tree { if blooddesk.proc.working(p) { return true } }
+    false
+}
+
+/// Colour steps up to this size between two captures are a fade in progress.
+const FADE: u64 = 16
+
+/// Returns once the focused application has nothing left to do, so the next input finds it ready.
+pub fn Computer.ready(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    c.s.round_trip()?
+    let pid = focused_pid(c)?
+    let start = std.sys.Clock.now()
+    let idle_since = start
+    while true {
+        let t = std.sys.Clock.now()
+        if c.busy(pid, t - start) { idle_since = std.sys.Clock.now() }
+        else if t - idle_since >= 600000 || t - start > blooddesk.sys.ms(5000) { return }
+        if t - start > blooddesk.sys.ms(5) { c.s.pump(1)? }
+    }
+}
+
+/// Waits until the screen has reacted to input sent at `sent` and come to rest. `spot` is where a
+/// click landed: when nothing but the clicked control changed, more may follow, so patience applies.
+pub fn Computer.settle(mut c: Computer, sent: u64, spot: Option<(i64, i64)>) -> Outcome needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    c.rest(sent, spot, 0)?
+}
+
+/// Like `settle`, but a changed screen must also have been still for `calm_ms`.
+pub fn Computer.rest(mut c: Computer, sent: u64, spot: Option<(i64, i64)>, calm_ms: u64) -> Outcome needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let ms = blooddesk.sys.ms(1)
+    let patience = c.cfg.int("settle_ms") * ms
+    c.s.round_trip()?
+    let window = blooddesk.hypr.active(c.instance)?
+    let pid = match window { .Some(w) => w.pid, .None => 0 }
+    // Applications draw on their next frame, which X11 ones time themselves at 60 Hz.
+    let hold = std.num.max(calm_ms * ms, match window { .Some(w) if w.xwayland => 20 * ms, _ => 10 * ms })
+    let out = Outcome {}
+    let still_since = sent
+    // How long nothing happened, leaving out the moments the application was at work. A blinking
+    // caret wakes it every now and then, which must not start the wait over.
+    let quiet: u64 = 0
+    let last = sent
+    let first = true
+    loop {
+        std.mem.swap(mut c.prev, mut c.now)
+        c.look()?
+        let t = std.sys.Clock.now()
+        let step = if first { blooddesk.frame.compare(c.before, c.now) } else { blooddesk.frame.compare(c.prev, c.now) }
+        first = false
+        // The small steps of a fade do not matter; anything else restarts the wait.
+        if !step.trivial() && step.peak > FADE {
+            still_since = t
+            quiet = 0
+        }
+        if step.count > 0 && !out.changed {
+            let all = blooddesk.frame.compare(c.before, c.now)
+            if !all.trivial() && all.peak > FADE {
+                out.changed = true
+                out.after_ms = (t - sent) / ms
+            }
+        }
+        // An application that repaints is alive. One that works without painting is not done yet.
+        let busy = step.count == 0 && c.busy(pid, t - sent)
+        if busy { still_since = std.sys.Clock.now() } else { quiet += t - last }
+        last = t
+        let rest = t - std.num.min(t, still_since)
+        if rest >= hold {
+            let sure = out.changed
+            if sure && spot is .Some(p) { sure = !blooddesk.frame.only_around(c.before, c.now, p.0, p.1) }
+            if sure || quiet >= patience { return out }
+        }
+        if t - sent > 600 * ms + 4 * hold && !busy && out.changed && rest < hold {
+            out.moving = true
+            return out
+        }
+        if t - sent > 5000 * ms {
+            out.busy = busy
+            out.moving = !busy
+            return out
+        }
+        if t - sent > 60 * ms { c.s.pump(6)? }
+    }
+}
+
+/// The newest capture as a PNG, which becomes the agent's current picture.
+pub fn Computer.picture(mut c: Computer, mut png: Vec<u8>) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    c.encoder.encode(c.now, mut png)
+    std.mem.swap(mut c.shown, mut c.now)
+    c.seen = true
+    c.drifted = false
+}
+
+// --- mouse ---
+
+fn Computer.check(c: Computer, x: i64, y: i64) fails { blooddesk.sys.Fail } {
+    if x < 0 || y < 0 || x >= c.width.to_i64() || y >= c.height.to_i64() {
+        fail blooddesk.sys.die("[$x, $y] is outside the ${c.width}x${c.height} screen")
+    }
+}
+
+fn Computer.jump(mut c: Computer, x: i64, y: i64) needs { std.sys.Clock } {
+    c.s.motion(x.to_u32(), y.to_u32(), c.width.to_u32(), c.height.to_u32())
+}
+
+/// Moves the cursor: at once, or gliding when `cursor_glide_ms` asks for it.
+pub fn Computer.move_to(mut c: Computer, x: i64, y: i64) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
+    c.check(x, y)?
+    c.seen = false
+    let glide = c.cfg.int("cursor_glide_ms")
+    let from = if glide > 0 { blooddesk.hypr.cursor(c.instance)? } else { (x, y) }
+    if from.0 != x || from.1 != y {
+        let steps = std.num.max(2, glide / 10).to_i64()
+        for i in 1..steps {
+            c.jump(from.0 + (x - from.0) * i / steps, from.1 + (y - from.1) * i / steps)
+            c.s.pump(10)?
+        }
+    }
+    c.jump(x, y)
+    c.s.c.flush()?
+}
+
+pub const LEFT: u32 = 0x110
+pub const RIGHT: u32 = 0x111
+pub const MIDDLE: u32 = 0x112
+
+pub fn Computer.click(mut c: Computer, x: i64, y: i64, button: u32, count: u64) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
+    c.move_to(x, y)?
+    let hold = c.cfg.int("press_ms")
+    for i in 0..count {
+        c.s.button(button, true)
+        if hold > 0 { c.s.pump(hold.to_i32())? }
+        c.s.button(button, false)
+    }
+    c.s.c.flush()?
+}
+
+pub fn Computer.hold_button(mut c: Computer, down: bool) needs { blooddesk.sys.Sys, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    c.seen = false
+    c.s.button(LEFT, down)
+    c.s.c.flush()?
+}
+
+/// Drags in small steps, letting the compositor and the application see each one.
+pub fn Computer.drag(mut c: Computer, x1: i64, y1: i64, x2: i64, y2: i64) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    c.check(x2, y2)?
+    c.move_to(x1, y1)?
+    c.s.button(LEFT, true)
+    c.ready()?
+    for i in 1..=12i64 {
+        c.jump(x1 + (x2 - x1) * i / 12, y1 + (y2 - y1) * i / 12)
+        c.s.pump(4)?
+    }
+    // Drop targets answer the drag before they accept a drop.
+    c.ready()?
+    c.jump(x2, y2)
+    c.s.pump(16)?
+    c.s.button(LEFT, false)
+    c.s.c.flush()?
+}
+
+pub fn Computer.scroll(mut c: Computer, x: i64, y: i64, direction: str, amount: u64) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
+    let axis: u32 = if direction == "left" || direction == "right" { 1 } else { 0 }
+    let step: i32 = match direction {
+        "up" | "left" => -1,
+        "down" | "right" => 1,
+        _ => fail blooddesk.sys.die("scroll_direction must be up, down, left or right"),
+    }
+    c.move_to(x, y)?
+    for i in 0..amount { c.s.wheel(axis, step) }
+    c.s.c.flush()?
+}
+
+// --- keyboard ---
+
+fn Computer.stroke(mut c: Computer, mods: [blooddesk.keys.Stroke], key: Option<blooddesk.keys.Stroke>) needs { blooddesk.sys.Sys, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    let held: u32 = 0
+    for m in mods {
+        c.s.key(m.code, true)
+        held = held | m.mods
+        c.s.set_mods(held)
+    }
+    if key is .Some(k) {
+        let extra = k.mods & blooddesk.keys.SHIFT != 0 && held & blooddesk.keys.SHIFT == 0
+        if extra {
+            c.s.key(42, true)
+            c.s.set_mods(held | blooddesk.keys.SHIFT)
+        }
+        c.s.key(k.code, true)
+        c.s.key(k.code, false)
+        if extra {
+            c.s.key(42, false)
+            c.s.set_mods(held)
+        }
+    }
+    let i = mods.len()
+    while i > 0 {
+        i -= 1
+        c.s.key(mods[i].code, false)
+    }
+    c.s.set_mods(0)
+    c.s.c.flush()?
+}
+
+/// Presses xdotool-style combinations separated by spaces, such as `ctrl+l Return`.
+pub fn Computer.press(mut c: Computer, combos: str) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    c.seen = false
+    let first = true
+    for combo in combos.split(" ") {
+        if combo.is_empty() { continue }
+        if !first { c.ready()? }
+        first = false
+        let k = blooddesk.keys.parse(combo)?
+        if k.key is .None && !k.name.is_empty() {
+            // Not on a US keyboard: let Hyprland find it on the desktop's layout.
+            let mods = ""
+            for m in k.mods {
+                mods.push(match m.mods { 1 => "SHIFT ", 4 => "CTRL ", 8 => "ALT ", 64 => "SUPER ", _ => "MOD5 " })
+            }
+            blooddesk.hypr.dispatch(c.instance, "hl.dsp.send_shortcut({ mods = ${blooddesk.hypr.lua(mods.trim())}, key = ${blooddesk.hypr.lua(k.name)} })")?
+        } else { c.stroke(k.mods, k.key)? }
+    }
+}
+
+/// How a text was entered.
+pub enum Typed { Pasted, Keyed, Ignored }
+
+/// Types by pasting, which carries any Unicode and is confirmed: the application asks us for the
+/// text. Line breaks press Return. Applications that never ask get ASCII text key by key.
+pub fn Computer.type_text(mut c: Computer, text: str) -> Typed needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    c.seen = false
+    let how: Typed = .Pasted
+    let first = true
+    for line in text.replace("\r\n", "\n").split("\n") {
+        if !first {
+            c.stroke([], .Some(blooddesk.keys.Stroke { code: 28, mods: 0 }))?
+            if !line.is_empty() { c.ready()? }
+        }
+        first = false
+        if line.is_empty() { continue }
+        if how is .Keyed {
+            c.type_keys(line)?
+            continue
+        }
+        if !c.paste(line)? {
+            if !ascii(line) { return .Ignored }
+            c.type_keys(line)?
+            how = .Keyed
+        }
+    }
+    how
+}
+
+fn ascii(s: str) -> bool {
+    for i in 0..s.len() { if blooddesk.keys.of_char(s.byte(i)) is .None { return false } }
+    true
+}
+
+fn Computer.type_keys(mut c: Computer, line: str) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    for i in 0..line.len() {
+        c.stroke([], blooddesk.keys.of_char(line.byte(i)))?
+        if i % 64 == 63 { c.ready()? }
+    }
+    c.ready()?
+}
+
+/// Offers `line` as the clipboard, presses the paste shortcut and waits until the application has
+/// read it. False when it never asked.
+fn Computer.paste(mut c: Computer, line: str) -> bool needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    c.s.offer_text(line)
+    c.s.round_trip()?
+    let window = blooddesk.hypr.active(c.instance)?
+    let .Some(w) = window else { fail blooddesk.sys.die("no window has the keyboard focus") }
+    let class = std.text.ascii_lower_str(w.class)
+    let terminal = false
+    for t in c.cfg.list("terminal_classes") { if !t.is_empty() && class.contains(std.text.ascii_lower_str(t)) { terminal = true } }
+    let ctrl = blooddesk.keys.Stroke { code: 29, mods: blooddesk.keys.CTRL }
+    let shift = blooddesk.keys.Stroke { code: 42, mods: blooddesk.keys.SHIFT }
+    let v: Option<blooddesk.keys.Stroke> = .Some(blooddesk.keys.Stroke { code: 47, mods: 0 })
+    c.s.clip_reads = 0
+    if terminal { c.stroke([ctrl, shift], v)? } else { c.stroke([ctrl], v)? }
+    let start = std.sys.Clock.now()
+    let idle_since = start
+    while c.s.clip_reads == 0 {
+        c.s.pump(2)?
+        if c.s.clip_failed { fail blooddesk.sys.die("the application stopped reading the text halfway") }
+        let t = std.sys.Clock.now()
+        if c.busy(w.pid, t - start) { idle_since = t }
+        if c.s.clip_reads == 0 && (t - idle_since > blooddesk.sys.ms(400) || t - start > blooddesk.sys.ms(8000)) { return false }
+    }
+    // It has the text; let it insert it before anything else arrives.
+    c.ready()?
+    true
+}
+
+/// Waits up to `seconds` for the screen to differ from the agent's last picture, or from now when
+/// input followed that, then for it to rest.
+pub fn Computer.wait_for_change(mut c: Computer, seconds: f64) -> Outcome needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let start = std.sys.Clock.now()
+    let limit = (seconds * 1000000000.0).to_u64()
+    if c.seen { c.before = c.shown.clone() } else { c.remember()? }
+    while std.sys.Clock.now() - start < limit {
+        c.look()?
+        if !blooddesk.frame.compare(c.before, c.now).trivial() {
+            let out = Outcome { changed: true, after_ms: (std.sys.Clock.now() - start) / 1000000 }
+            let _ = c.settle(std.sys.Clock.now(), .None)?
+            return out
+        }
+        c.s.pump(8)?
+    }
+    Outcome {}
+}
+
+/// A magnified part of the screen, up to four times larger.
+pub fn Computer.zoom(mut c: Computer, x1: i64, y1: i64, x2: i64, y2: i64, mut png: Vec<u8>) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    c.look()?
+    let w = c.width.to_i64()
+    let h = c.height.to_i64()
+    let left = std.num.clamp(std.num.min(x1, x2), 0, w - 1)
+    let right = std.num.clamp(std.num.max(x1, x2), left + 1, w)
+    let top = std.num.clamp(std.num.min(y1, y2), 0, h - 1)
+    let bottom = std.num.clamp(std.num.max(y1, y2), top + 1, h)
+    c.encoder.encode(blooddesk.frame.magnify(c.now, left.to_u64(), top.to_u64(), right.to_u64(), bottom.to_u64()), mut png)
+}

@@ -1,0 +1,134 @@
+/// The agent's keyboard: a fixed US layout, so shortcuts and characters never depend on the user's.
+namespace blooddesk.keys
+
+pub const KEYMAP: str = "xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; xkb_types { include \"complete\" }; xkb_compat { include \"complete\" }; xkb_symbols { include \"pc+us+inet(evdev)\" }; };\n"
+
+pub const SHIFT: u32 = 1
+pub const CTRL: u32 = 4
+pub const ALT: u32 = 8
+pub const LOGO: u32 = 64
+pub const ALTGR: u32 = 128
+
+/// A key and the modifiers it needs.
+@derive(Copy, Eq, Show)
+pub struct Stroke { code: u32, mods: u32 }
+
+/// Unshifted and shifted characters by key code. Code 0 does not exist, so gaps are spaces.
+const PLAIN: str = "  1234567890-=  qwertyuiop[]  asdfghjkl;'` \\zxcvbnm,./"
+const SHIFTED: str = "  !@#$$%^&*()_+  QWERTYUIOP{}  ASDFGHJKL:\"~ |ZXCVBNM<>?"
+
+/// The key that types an ASCII character.
+pub fn of_char(c: u8) -> Option<Stroke> {
+    if c == ' ' { return .Some(Stroke { code: 57, mods: 0 }) }
+    for i in 2..PLAIN.len() {
+        if PLAIN.byte(i) == c { return .Some(Stroke { code: i.to_u32(), mods: 0 }) }
+        if SHIFTED.byte(i) == c { return .Some(Stroke { code: i.to_u32(), mods: SHIFT }) }
+    }
+    .None
+}
+
+pub fn modifier(name: str) -> Option<Stroke> {
+    match name {
+        "ctrl" | "control" | "control_l" | "control_r" => .Some(Stroke { code: 29, mods: CTRL }),
+        "shift" | "shift_l" | "shift_r" => .Some(Stroke { code: 42, mods: SHIFT }),
+        "alt" | "alt_l" | "option" => .Some(Stroke { code: 56, mods: ALT }),
+        "altgr" | "alt_r" => .Some(Stroke { code: 100, mods: ALTGR }),
+        "super" | "meta" | "cmd" | "win" | "logo" | "super_l" => .Some(Stroke { code: 125, mods: LOGO }),
+        _ => .None,
+    }
+}
+
+/// Key codes by lower-case xkb name or everyday name.
+pub fn named(name: str) -> Option<Stroke> {
+    let code: u32 = match name {
+        "escape" | "esc" => 1,
+        "backspace" => 14,
+        "tab" => 15,
+        "return" | "enter" => 28,
+        "space" => 57,
+        "caps_lock" | "capslock" => 58,
+        "f1" => 59, "f2" => 60, "f3" => 61, "f4" => 62, "f5" => 63,
+        "f6" => 64, "f7" => 65, "f8" => 66, "f9" => 67, "f10" => 68, "f11" => 87, "f12" => 88,
+        "num_lock" => 69,
+        "scroll_lock" => 70,
+        "home" => 102,
+        "up" => 103,
+        "page_up" | "pageup" | "prior" => 104,
+        "left" => 105,
+        "right" => 106,
+        "end" => 107,
+        "down" => 108,
+        "page_down" | "pagedown" | "next" => 109,
+        "insert" => 110,
+        "delete" | "del" => 111,
+        "print" => 99,
+        "pause" => 119,
+        "menu" => 127,
+        "kp_enter" => 96,
+        "xf86audiomute" => 113,
+        "xf86audiolowervolume" => 114,
+        "xf86audioraisevolume" => 115,
+        "xf86audioplay" => 164,
+        _ => 0,
+    }
+    if code != 0 { return .Some(Stroke { code, mods: 0 }) }
+    let ch: str = match name {
+        "minus" => "-", "equal" => "=", "bracketleft" => "[", "bracketright" => "]", "semicolon" => ";",
+        "apostrophe" => "'", "grave" => "`", "backslash" => "\\", "comma" => ",", "period" => ".", "slash" => "/",
+        "plus" => "+", "underscore" => "_", "exclam" => "!", "at" => "@", "numbersign" => "#", "dollar" => "$$",
+        "percent" => "%", "asciicircum" => "^", "ampersand" => "&", "asterisk" => "*", "parenleft" => "(",
+        "parenright" => ")", "braceleft" => "{", "braceright" => "}", "colon" => ":", "quotedbl" => "\"",
+        "asciitilde" => "~", "bar" => "|", "less" => "<", "greater" => ">", "question" => "?",
+        _ => "",
+    }
+    if ch.len() == 1 { of_char(ch.byte(0)) } else { .None }
+}
+
+/// One combination such as `ctrl+shift+t`: modifiers in the order given, then at most one key.
+pub struct Combo { mods: Vec<Stroke>, key: Option<Stroke>, name: str }
+
+/// Reads an xdotool-style combination. The key stays `.None` with its `name` set when the US layout
+/// has no such key.
+pub fn parse(combo: str) -> Combo fails { blooddesk.sys.Fail } {
+    let out = Combo { mods: [], key: .None, name: "" }
+    let rest: str = combo.clone()
+    // "ctrl++" means ctrl and the plus key.
+    if rest == "+" || rest.ends_with("++") { rest = "${rest[0..rest.len() - 1]}plus" }
+    for part in rest.split("+") {
+        if part.is_empty() { continue }
+        let low = std.text.ascii_lower_str(part)
+        if modifier(low) is .Some(m) {
+            out.mods.push(m)
+            continue
+        }
+        if !out.name.is_empty() { fail blooddesk.sys.die("only one key per combination, got '$combo'") }
+        out.name = part.clone()
+        out.key = if part.len() == 1 {
+            // xdotool reads a capital letter with modifiers as the plain key: ctrl+L is ctrl+l.
+            if out.mods.is_empty() { of_char(part.byte(0)) } else { of_char(low.byte(0)) }
+        } else { named(low) }
+    }
+    if out.mods.is_empty() && out.name.is_empty() { fail blooddesk.sys.die("cannot read the key combination '$combo'") }
+    out
+}
+
+test "the two layout rows line up with the kernel's key codes" {
+    assert of_char('1') == .Some(Stroke { code: 2, mods: 0 })
+    assert of_char('q') == .Some(Stroke { code: 16, mods: 0 })
+    assert of_char('A') == .Some(Stroke { code: 30, mods: SHIFT })
+    assert of_char('`') == .Some(Stroke { code: 41, mods: 0 })
+    assert of_char('|') == .Some(Stroke { code: 43, mods: SHIFT })
+    assert of_char('z') == .Some(Stroke { code: 44, mods: 0 })
+    assert of_char('$') == .Some(Stroke { code: 5, mods: SHIFT })
+    assert of_char('?') == .Some(Stroke { code: 53, mods: SHIFT })
+}
+
+test "combinations keep modifiers, the plus key and unknown names apart" {
+    let c = parse("ctrl++")?
+    assert c.mods == [Stroke { code: 29, mods: CTRL }]
+    assert c.key == .Some(Stroke { code: 13, mods: SHIFT })
+    assert parse("ctrl+L")?.key == .Some(Stroke { code: 38, mods: 0 })
+    assert parse("Page_Down")?.key == .Some(Stroke { code: 109, mods: 0 })
+    let odd = parse("eacute")?
+    assert odd.key == .None && odd.name == "eacute"
+}

@@ -1,0 +1,24 @@
+/// Compares the screenshot PNG writer with the `image` package on real pictures.
+namespace blooddesk.bench.png
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, image.Error } {
+    for path in std.os.args() {
+        let img = image.png_decode(std.sys.Fs.read(path)?, image.Caps.default(), .Pillow)?
+        let f = blooddesk.frame.Frame { width: img.w.to_u64(), height: img.h.to_u64(), px: img.pixels.clone() }
+        let e = blooddesk.png.Encoder.new()
+        let out: Vec<u8> = []
+        for i in 0..4u64 { e.encode(f, mut out) }
+        let t0 = std.perf.now_ns()
+        e.encode(f, mut out)
+        let t1 = std.perf.now_ns()
+        let ref = image.png.encode(img)?
+        let t2 = std.perf.now_ns()
+        // The frame was read as R, G, B, so a correct writer returns red and blue swapped.
+        let back = image.png_decode(out, image.Caps.default(), .Pillow)?
+        let bad: u64 = 0
+        for i in 0..img.pixels.len() / 4 {
+            if back.pixels[i * 4] != img.pixels[i * 4 + 2] || back.pixels[i * 4 + 1] != img.pixels[i * 4 + 1] || back.pixels[i * 4 + 2] != img.pixels[i * 4] { bad += 1 }
+        }
+        std.sys.Stdio.eprintln("${img.w}x${img.h} ours ${(t1 - t0) / 1000} us ${out.len()} B, image ${(t2 - t1) / 1000} us ${ref.len()} B, wrong pixels $bad")
+    }
+}

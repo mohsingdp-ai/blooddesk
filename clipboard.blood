@@ -1,0 +1,75 @@
+/// Shares the clipboard with the desktop while the user has taken over. A helper process holds both
+/// clipboards open and copies every change across. When the agent gets control back it ends and the
+/// desktop's clipboard is emptied, so nothing the user copied stays within the agent's reach.
+namespace blooddesk.clipboard
+
+fn pid_file() -> str needs { std.sys.Env } { "${blooddesk.config.runtime_dir()}/clipboard.pid" }
+
+pub fn share(s: blooddesk.desk.State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, blooddesk.sys.Sys } {
+    end()
+    let host = std.sys.Env.var_non_empty("WAYLAND_DISPLAY") ?? return
+    let me = std.sys.Fs.read_link("/proc/self/exe") catch { _ => return }
+    let script = "echo $$$$ > ${blooddesk.shell.quote(pid_file())}; exec ${blooddesk.shell.quote(me)} clip-share ${blooddesk.shell.quote(host)} ${blooddesk.shell.quote(s.socket)} > /dev/null 2>&1 < /dev/null"
+    let _ = blooddesk.shell.run(["setsid", "-f", "sh", "-c", script], 5)
+}
+
+fn end() needs { std.sys.Env, std.sys.Fs, blooddesk.sys.Sys } {
+    let pid = std.num.parse_i64((std.sys.Fs.read_text(pid_file()) catch { _ => "" }).trim()) ?? 0
+    std.sys.Fs.remove(pid_file()) catch { _ => {} }
+    // The number may have been reused after a crash; only end our own helper.
+    let cmd = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => return }
+    if pid > 1 && std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move cmd)).contains("clip-share") {
+        let _ = blooddesk.sys.Sys.kill(pid.to_i32(), 15)
+    }
+}
+
+/// Stops sharing and empties the desktop's clipboard.
+pub fn stop(s: blooddesk.desk.State) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    end()
+    try {
+        let d = blooddesk.session.Session.open("${blooddesk.hypr.runtime_root()}/${s.socket}")?
+        d.clear_clipboard()
+        d.round_trip()?
+        d.close()
+    } catch { _ => {} }
+}
+
+/// Types we carry, best first; anything else stays where it is.
+const WANTED: [str; 6] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING", "image/png"]
+
+/// The helper process: runs until either session closes.
+pub fn serve(host: str, desk: str) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Env, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    let root = blooddesk.hypr.runtime_root()
+    let a = blooddesk.session.Session.open_clipboard(if host.starts_with("/") { host.clone() } else { "$root/$host" })?
+    let b = blooddesk.session.Session.open_clipboard("$root/$desk")?
+    // What the user copied before taking over is there right away; what the desktop holds stays.
+    let seen_a: u64 = 0
+    let seen_b = b.selection_serial
+    while true {
+        let _ = blooddesk.sys.either(a.c.fd, b.c.fd, 1000)
+        a.pump(0)?
+        b.pump(0)?
+        if a.selection_serial != seen_a {
+            seen_a = a.selection_serial
+            carry(mut a, mut b)?
+        }
+        if b.selection_serial != seen_b {
+            seen_b = b.selection_serial
+            carry(mut b, mut a)?
+        }
+    }
+}
+
+/// Copies the clipboard of `from` to `to`, unless we put it there ourselves.
+fn carry(mut from: blooddesk.session.Session, mut to: blooddesk.session.Session) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    if from.offer == 0 || from.offer_types.contains(blooddesk.session.OURS) { return }
+    for t in WANTED {
+        if !from.offer_types.contains(t) { continue }
+        let data = from.receive(t)?
+        if data.is_empty() { return }
+        if t == "image/png" { to.offer_bytes(move data, ["image/png", blooddesk.session.OURS]) }
+        else { to.offer_bytes(move data, ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT", blooddesk.session.OURS]) }
+        to.pump(0)?
+        return
+    }
+}

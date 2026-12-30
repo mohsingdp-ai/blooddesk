@@ -1,0 +1,34 @@
+/// Times single screen captures.
+namespace blooddesk.bench.cap
+
+pub fn go() needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { blooddesk.sys.Fail } {
+    let s = blooddesk.session.Session.open(std.os.args()[1])?
+    let f = blooddesk.frame.Frame.empty()
+    let plain = blooddesk.session.Session.open(std.os.args()[1])?
+    plain.dmabuf = 0
+    let g = blooddesk.frame.Frame.empty()
+    let bad: u64 = 0
+    for i in 0..20u32 {
+        s.motion(100 + i * 50, 300 + i * 10, 1280, 800)
+        s.pump(300)?
+        s.capture(.None, false, mut f)?
+        plain.capture(.None, false, mut g)?
+        let d = blooddesk.frame.compare(f, g)
+        if d.count > 0 {
+            bad += 1
+            std.sys.Stdio.eprintln("$d")
+        }
+    }
+    std.sys.Stdio.eprintln("graphics buffer: ${s.buffer_card >= 0}, pictures that differ from plain memory: $bad of 20")
+    for gap in [0i32, 1, 3, 7, 13] {
+        let all: Vec<u64> = []
+        for i in 0..40u64 {
+            if gap > 0 { s.pump(gap)? }
+            let a = std.sys.Clock.now()
+            s.capture(.None, false, mut f)?
+            all.push((std.sys.Clock.now() - a) / 1000)
+        }
+        all.sort()
+        std.sys.Stdio.eprintln("gap $gap ms: median ${all[20]} us, min ${all[0]}, max ${all[39]}")
+    }
+}

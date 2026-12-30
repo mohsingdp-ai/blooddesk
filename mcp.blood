@@ -1,0 +1,196 @@
+/// The `computer` tool: reading its arguments, running its actions and answering.
+namespace blooddesk.mcp
+
+/// What a tool call answers: text, and a PNG when there is one.
+pub struct Reply { text: str, png: Vec<u8>, has_png: bool }
+
+pub struct Args {
+    action: str = ""
+    at: Option<(i64, i64)>
+    from: Option<(i64, i64)>
+    text: str = ""
+    direction: str = "down"
+    amount: u64 = 3
+    seconds: f64 = 1.0
+    area: Vec<i64>
+    picture: bool = true
+}
+
+fn malformed(e: std.json.Bad) -> blooddesk.sys.Fail { blooddesk.sys.die("bad arguments: $e") }
+
+fn numbers(c: std.json.Cursor, key: str) -> Vec<i64> fails { std.json.Bad } {
+    let out: Vec<i64> = []
+    if c.get_field(key)? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(x) { out.push(x.as_f64()?.to_i64()) }
+    }
+    out
+}
+
+fn pair(v: Vec<i64>) -> Option<(i64, i64)> { if v.len() == 2 { .Some((v[0], v[1])) } else { .None } }
+
+pub fn Args.read(c: std.json.Cursor) -> Args fails { blooddesk.sys.Fail } {
+    try {
+        Args {
+            action: c.str_or("action", "")?,
+            at: pair(numbers(c, "coordinate")?), from: pair(numbers(c, "start_coordinate")?),
+            text: c.str_or("text", "")?, direction: c.str_or("scroll_direction", "down")?,
+            amount: c.u64_or("scroll_amount", 3)?, seconds: c.f64_or("duration", 1.0)?,
+            area: numbers(c, "region")?, picture: c.bool_or("screenshot", true)?,
+        }
+    } catch { e => fail malformed(e) }
+}
+
+fn needed(p: Option<(i64, i64)>, key: str) -> (i64, i64) fails { blooddesk.sys.Fail } {
+    let .Some(v) = p else { fail blooddesk.sys.die("$key [x, y] is required for this action") }
+    v
+}
+
+/// Whether an action only looks and so needs no waiting afterwards.
+pub fn looks(action: str) -> bool {
+    match action { "screenshot" | "cursor_position" | "wait" | "zoom" | "wait_for_change" => true, _ => false }
+}
+
+/// Sends the input of one action. Returns the sentence that describes it, and where a click landed.
+fn act(mut c: blooddesk.computer.Computer, a: Args) -> (str, Option<(i64, i64)>) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let here: (i64, i64) = match a.at {
+        .Some(p) => p,
+        .None => match a.action {
+            "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" | "scroll" => blooddesk.hypr.cursor(c.instance)?,
+            _ => (0, 0),
+        },
+    }
+    match a.action {
+        "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" => {
+            let button = match a.action {
+                "right_click" => blooddesk.computer.RIGHT,
+                "middle_click" => blooddesk.computer.MIDDLE,
+                _ => blooddesk.computer.LEFT,
+            }
+            let count: u64 = match a.action { "double_click" => 2, "triple_click" => 3, _ => 1 }
+            c.click(here.0, here.1, button, count)?
+            ("${a.action} at [${here.0}, ${here.1}].", .Some(here))
+        }
+        "mouse_move" => {
+            let p = needed(a.at, "coordinate")?
+            c.move_to(p.0, p.1)?
+            ("Moved to [${p.0}, ${p.1}].", .Some(p))
+        }
+        "left_click_drag" => {
+            let from = match a.from { .Some(p) => p, .None => blooddesk.hypr.cursor(c.instance)? }
+            let to = needed(a.at, "coordinate")?
+            c.drag(from.0, from.1, to.0, to.1)?
+            ("Dragged [${from.0}, ${from.1}] -> [${to.0}, ${to.1}].", .None)
+        }
+        "left_mouse_down" | "left_mouse_up" => {
+            if a.at is .Some(p) { c.move_to(p.0, p.1)? }
+            c.hold_button(a.action == "left_mouse_down")?
+            (a.action.replace("_", " "), .None)
+        }
+        "scroll" => {
+            let n = std.num.clamp(a.amount, 1, 30)
+            c.scroll(here.0, here.1, a.direction, n)?
+            ("Scrolled ${a.direction} $n at [${here.0}, ${here.1}].", .None)
+        }
+        "type" => {
+            if a.text.is_empty() { fail blooddesk.sys.die("type needs text") }
+            let n: u64 = 0
+            for ch in a.text.chars() { n += 1 }
+            match c.type_text(a.text)? {
+                .Pasted => ("Typed $n characters.", .None),
+                .Keyed => ("Typed $n characters key by key, because the application does not take pasted text.", .None),
+                .Ignored => fail blooddesk.sys.die("the text was not entered: nothing on the desktop read it. Is a text field focused?"),
+            }
+        }
+        "key" => {
+            if a.text.is_empty() { fail blooddesk.sys.die("key needs text, e.g. 'ctrl+l'") }
+            c.press(a.text)?
+            ("Pressed ${a.text}.", .None)
+        }
+        _ => fail blooddesk.sys.die("unknown action '${a.action}'"),
+    }
+}
+
+/// Runs steps in order, waiting for the application between them, and pictures the end result.
+pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, picture: bool) -> Reply needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let reply = Reply { text: "", png: [], has_png: false }
+    let last = steps[steps.len() - 1]
+    let compare = picture && !looks(last.action)
+    let stale = c.seen && c.drifted && !looks(steps[0].action)
+    c.wake(true)?
+    let sent: u64 = 0
+    let spot: Option<(i64, i64)> = .None
+    for i in 0..steps.len() {
+        let a = steps[i]
+        if i > 0 { reply.text.push("\n") }
+        match a.action {
+            "screenshot" => reply.text.push("Screen ${c.width}x${c.height}."),
+            "cursor_position" => {
+                let p = blooddesk.hypr.cursor(c.instance)?
+                reply.text.push("Cursor at [${p.0}, ${p.1}].")
+            }
+            "wait" => {
+                let until = std.sys.Clock.now() + (std.num.clamp(a.seconds, 0.0, 30.0) * 1000000000.0).to_u64()
+                while std.sys.Clock.now() < until {
+                    c.s.pump(std.num.min(100, (until - std.sys.Clock.now()) / 1000000 + 1).to_i32())?
+                }
+                reply.text.push("Waited.")
+            }
+            "wait_for_change" => {
+                let o = c.wait_for_change(std.num.clamp(a.seconds, 0.0, 30.0))?
+                reply.text.push(if o.changed { "The screen changed after ${o.after_ms} ms." } else { "The screen did not change." })
+            }
+            "zoom" => {
+                if a.area.len() != 4 { fail blooddesk.sys.die("zoom needs region [x1, y1, x2, y2]") }
+                c.zoom(a.area[0], a.area[1], a.area[2], a.area[3], mut reply.png)?
+                reply.has_png = true
+                reply.text.push("Zoomed into [${a.area[0]}, ${a.area[1]}, ${a.area[2]}, ${a.area[3]}].")
+            }
+            _ => {
+                // The final picture compares with the screen just before the last input. The cursor
+                // moves first, because it is drawn into captures and must not count as a reaction.
+                if compare && i + 1 == steps.len() {
+                    if a.at is .Some(p) && a.action != "left_click_drag" {
+                        c.move_to(p.0, p.1)?
+                        // Let highlights under the cursor appear first.
+                        c.ready()?
+                    }
+                    c.remember()?
+                }
+                sent = std.sys.Clock.now()
+                let done = act(mut c, a) catch { e => {
+                    if steps.len() == 1 { fail e }
+                    fail blooddesk.sys.die("step ${i + 1} of ${steps.len()} (${a.action}) failed, later steps were not run: ${e.msg}")
+                } }
+                reply.text.push(done.0)
+                spot = done.1
+                if i + 1 < steps.len() || !picture { c.ready()? }
+            }
+        }
+    }
+    if picture && !reply.has_png {
+        if compare { reply.text.push(c.settle(sent, spot)?.text()) } else { c.look()? }
+        c.picture(mut reply.png)?
+        reply.has_png = true
+    }
+    if stale { reply.text.push(" Note: the screen had changed again after your previous picture, before this action.") }
+    reply
+}
+
+/// Writes a tool result as one JSON-RPC line.
+pub fn write_reply(id: [u8], reply: Reply, is_error: bool, mut out: Vec<u8>) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_bytes(id)
+    out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    out.push_str(std.json.encode(reply.text))
+    out.push_str("}")
+    if reply.has_png {
+        out.push_str(",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"")
+        let at = out.len()
+        let n = std.enc.base64_encoded_len(reply.png.len(), .Standard)
+        out.resize_u8(at + n, 0)
+        let _ = std.enc.base64_encode_into(reply.png, .Standard, mut out.items.slice_mut(at, at + n))
+        out.push_str("\"}")
+    }
+    out.push_str(if is_error { "],\"isError\":true}}\n" } else { "]}}\n" })
+}

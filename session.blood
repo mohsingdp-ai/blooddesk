@@ -1,0 +1,480 @@
+/// One agent connection to the desktop: screen capture, pointer, keyboard and clipboard.
+namespace blooddesk.session
+
+pub struct Session {
+    c: blooddesk.wire.Conn
+    output: u32
+    shm: u32
+    screencopy: u32
+    pointer: u32
+    keyboard: u32
+    device: u32
+    data_manager: u32
+    error: str
+    // The frame request in flight.
+    frame: u32
+    frame_info: bool
+    frame_ready: bool
+    frame_failed: bool
+    width: u64
+    height: u64
+    stride: u64
+    format: u32
+    buffer: u32
+    buffer_file: i32
+    /// The graphics buffer behind `buffer_file`, or -1 when `buffer` is plain shared memory.
+    buffer_card: i32
+    /// Which frame shape `buffer` fits.
+    buffer_shape: u64
+    /// The graphics-buffer protocol, 0 when unavailable or refused.
+    dmabuf: u32
+    params: u32
+    params_done: bool
+    card_format: u32
+    // Round trips.
+    sync: u32
+    synced: bool
+    // The text we currently offer for pasting.
+    source: u32
+    clip: Vec<u8>
+    clip_reads: u64
+    clip_failed: bool
+    // What others put on the clipboard.
+    offer: u32
+    offer_types: Vec<str>
+    pending_offer: u32
+    pending_types: Vec<str>
+    selection_serial: u64
+    mods: u32
+}
+
+@derive(Copy)
+struct Global { name: u32, version: u32 }
+
+/// Mime types a pasted text is offered as.
+const TEXT_TYPES: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
+
+/// A type we add to everything we put on a clipboard, to recognise our own.
+pub const OURS: str = "application/x-blooddesk"
+
+/// Connects with everything the agent needs.
+pub fn Session.open(path: str) -> Session needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    connect(path, true)?
+}
+
+/// Connects for the clipboard only: no pointer, keyboard or screen, so it is safe on the user's
+/// own session.
+pub fn Session.open_clipboard(path: str) -> Session needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    connect(path, false)?
+}
+
+fn connect(path: str, full: bool) -> Session needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    let c = blooddesk.wire.Conn.open(path)?
+    let registry = c.new_id()
+    c.begin(1, 1)
+    c.u(registry)
+    c.end()
+    let done = c.new_id()
+    c.begin(1, 0)
+    c.u(done)
+    c.end()
+    c.flush()?
+    let globals: Map<str, Global> = Map.new()
+    let more = true
+    while more {
+        if !c.fill(3000)? { fail blooddesk.sys.die("the desktop does not answer") }
+        while c.next_event() is .Some(e) {
+            if e.obj == registry && e.op == 0 {
+                let name = c.arg_str(e, 1)
+                let version = c.arg(e, (e.len / 4) - 1)
+                if !globals.contains(name) { globals.insert(move name, Global { name: c.arg(e, 0), version }) }
+            } else if e.obj == done { more = false }
+        }
+    }
+    let seat = bind(mut c, registry, globals, "wl_seat", 5)?
+    let data_manager = bind(mut c, registry, globals, "zwlr_data_control_manager_v1", 2)?
+    let output: u32 = 0
+    let shm: u32 = 0
+    let screencopy: u32 = 0
+    let dmabuf: u32 = 0
+    let pointer: u32 = 0
+    let keyboard: u32 = 0
+    if full {
+        output = bind(mut c, registry, globals, "wl_output", 3)?
+        shm = bind(mut c, registry, globals, "wl_shm", 1)?
+        screencopy = bind(mut c, registry, globals, "zwlr_screencopy_manager_v1", 3)?
+        if globals.contains("zwp_linux_dmabuf_v1") { dmabuf = bind(mut c, registry, globals, "zwp_linux_dmabuf_v1", 3)? }
+        let pointers = bind(mut c, registry, globals, "zwlr_virtual_pointer_manager_v1", 2)?
+        let keyboards = bind(mut c, registry, globals, "zwp_virtual_keyboard_manager_v1", 1)?
+        pointer = c.new_id()
+        c.begin(pointers, 2)
+        c.u(seat)
+        c.u(output)
+        c.u(pointer)
+        c.end()
+        keyboard = c.new_id()
+        c.begin(keyboards, 0)
+        c.u(seat)
+        c.u(keyboard)
+        c.end()
+    }
+    let device = c.new_id()
+    c.begin(data_manager, 1)
+    c.u(device)
+    c.u(seat)
+    c.end()
+    c.flush()?
+    let s = Session {
+        c: move c, output, shm, screencopy, pointer, keyboard, device, data_manager, error: "",
+        frame: 0, frame_info: false, frame_ready: false, frame_failed: false, width: 0, height: 0, stride: 0, format: 0,
+        buffer: 0, buffer_file: -1, buffer_card: -1,
+        buffer_shape: 0, dmabuf, params: 0, params_done: false, card_format: 0, sync: 0, synced: true, source: 0, clip: [], clip_reads: 0,
+        clip_failed: false, offer: 0, offer_types: [], pending_offer: 0, pending_types: [], selection_serial: 0, mods: 0,
+    }
+    if full { s.send_keymap()? }
+    s.round_trip()?
+    s
+}
+
+fn bind(mut c: blooddesk.wire.Conn, registry: u32, globals: Map<str, Global>, name: str, version: u32) -> u32 fails { blooddesk.sys.Fail } {
+    let .Some(g) = globals.lookup(name) else { fail blooddesk.sys.die("the desktop lacks $name") }
+    let id = c.new_id()
+    c.begin(registry, 0)
+    c.u(g.name)
+    c.s(name)
+    c.u(std.num.min(version, g.version))
+    c.u(id)
+    c.end()
+    id
+}
+
+pub fn Session.close(mut s: Session) needs { blooddesk.sys.Sys } {
+    s.drop_buffer()
+    s.c.close()
+}
+
+/// Handles every received event, then waits up to `timeout_ms` for more.
+pub fn Session.pump(mut s: Session, timeout_ms: i32) needs { blooddesk.sys.Sys, std.Unsafe } fails { blooddesk.sys.Fail } {
+    if s.c.out.len() > 0 { s.c.flush()? }
+    let _ = s.c.fill(timeout_ms)?
+    while s.c.next_event() is .Some(e) { s.handle(e) }
+    if s.error.len() > 0 { fail blooddesk.sys.die(s.error.clone()) }
+}
+
+fn Session.handle(mut s: Session, e: blooddesk.wire.Event) needs { blooddesk.sys.Sys } {
+    if e.obj == 1 {
+        if e.op == 0 { s.error = "desktop protocol error: ${s.c.arg_str(e, 2)}" }
+    } else if e.obj == s.sync {
+        s.synced = true
+    } else if e.obj == s.frame {
+        if e.op == 0 {
+            s.format = s.c.arg(e, 0)
+            s.width = s.c.arg(e, 1).to_u64()
+            s.height = s.c.arg(e, 2).to_u64()
+            s.stride = s.c.arg(e, 3).to_u64()
+        } else if e.op == 5 { s.card_format = s.c.arg(e, 0) }
+        else if e.op == 6 { s.frame_info = true }
+        else if e.op == 2 { s.frame_ready = true }
+        else if e.op == 3 { s.frame_failed = true }
+    } else if e.obj == s.params {
+        s.buffer = if e.op == 0 { s.c.arg(e, 0) } else { 0 }
+        s.params_done = true
+    } else if e.obj == s.source && e.op == 0 {
+        // The application reads the text we offer. It has all of it once we close the pipe.
+        let fd = s.c.fds.remove_copy(0) ?? -1
+        if fd >= 0 {
+            if blooddesk.sys.write_all(fd, s.clip, 2000) { s.clip_reads += 1 } else { s.clip_failed = true }
+            let _ = blooddesk.sys.Sys.close(fd)
+        }
+    } else if e.obj == s.source && e.op == 1 {
+        s.destroy(s.source, 1)
+        s.source = 0
+    } else if e.obj == s.device {
+        if e.op == 0 {
+            s.pending_offer = s.c.arg(e, 0)
+            s.pending_types = []
+        } else if e.op == 1 {
+            if s.offer != 0 { s.destroy(s.offer, 1) }
+            s.offer = s.c.arg(e, 0)
+            s.offer_types = if s.offer != 0 { std.mem.take(mut s.pending_types) } else { [] }
+            s.selection_serial += 1
+        } else if e.op == 3 {
+            let primary = s.c.arg(e, 0)
+            if primary != 0 { s.destroy(primary, 1) }
+        }
+    } else if e.obj == s.pending_offer && e.op == 0 {
+        s.pending_types.push(s.c.arg_str(e, 0))
+    }
+}
+
+fn Session.destroy(mut s: Session, obj: u32, op: u16) {
+    s.c.begin(obj, op)
+    s.c.end()
+}
+
+/// Returns once the compositor has processed everything sent so far.
+pub fn Session.round_trip(mut s: Session) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    s.sync = s.c.new_id()
+    s.synced = false
+    s.c.begin(1, 0)
+    s.c.u(s.sync)
+    s.c.end()
+    let until = std.sys.Clock.now() + blooddesk.sys.ms(3000)
+    while !s.synced {
+        if std.sys.Clock.now() > until { fail blooddesk.sys.die("the desktop does not answer") }
+        s.pump(200)?
+    }
+}
+
+// --- screen ---
+
+/// Captures the screen, or `area` as (x, y, w, h), into `into` as rows of B, G, R, X bytes.
+pub fn Session.capture(mut s: Session, area: Option<(u64, u64, u64, u64)>, cursor: bool, mut into: blooddesk.frame.Frame) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    s.frame = s.c.new_id()
+    s.frame_info = false
+    s.frame_ready = false
+    s.frame_failed = false
+    s.c.begin(s.screencopy, if area.is_some() { 1 } else { 0 })
+    s.c.u(s.frame)
+    s.c.i(if cursor { 1 } else { 0 })
+    s.c.u(s.output)
+    if area is .Some(r) {
+        s.c.u(r.0.to_u32())
+        s.c.u(r.1.to_u32())
+        s.c.u(r.2.to_u32())
+        s.c.u(r.3.to_u32())
+    }
+    s.c.end()
+    let until = std.sys.Clock.now() + blooddesk.sys.ms(4000)
+    while !s.frame_info && !s.frame_failed {
+        if std.sys.Clock.now() > until { fail blooddesk.sys.die("screenshot timed out") }
+        s.pump(200)?
+    }
+    if !s.frame_failed {
+        s.ensure_buffer()?
+        s.c.begin(s.frame, 0)
+        s.c.u(s.buffer)
+        s.c.end()
+        while !s.frame_ready && !s.frame_failed {
+            if std.sys.Clock.now() > until { fail blooddesk.sys.die("screenshot timed out; the desktop is not drawing") }
+            s.pump(200)?
+        }
+    }
+    s.destroy(s.frame, 1)
+    s.frame = 0
+    if s.frame_failed { fail blooddesk.sys.die("the desktop refused the screenshot") }
+    // 1 is XRGB8888 and 0 ARGB8888, both B, G, R, X in memory.
+    if s.format > 1 { fail blooddesk.sys.die("unexpected pixel format ${s.format}") }
+    let len = s.width * s.height * 4
+    into.width = s.width
+    into.height = s.height
+    into.px.resize_u8(len, 0)
+    if s.stride != s.width * 4 { fail blooddesk.sys.die("unexpected row length") }
+    s.sync_card(true)
+    let got = blooddesk.sys.Sys.pread(s.buffer_file, mut into.px, 0)
+    s.sync_card(false)
+    if got != len.to_i64() { fail blooddesk.sys.die("cannot read the captured frame") }
+}
+
+/// A buffer that fits the announced frame, replaced when the frame's size changes. The graphics
+/// card draws straight into shared memory when it can; otherwise the compositor copies.
+fn Session.ensure_buffer(mut s: Session) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    let shape = s.width * 1000003 + s.height * 7 + s.format.to_u64()
+    if s.buffer != 0 && s.buffer_shape == shape { return }
+    s.drop_buffer()
+    s.buffer_shape = shape
+    s.c.flush()?
+    let size = s.stride * s.height
+    // XR24 and AR24: the same B, G, R, X bytes as the shared-memory formats.
+    if s.dmabuf != 0 && (s.card_format == 0x34325258 || s.card_format == 0x34325241) {
+        if blooddesk.sys.graphics_file(size) is .Some(g) {
+            s.buffer_file = g.0
+            s.buffer_card = g.1
+            s.params = s.c.new_id()
+            s.params_done = false
+            s.c.begin(s.dmabuf, 1)
+            s.c.u(s.params)
+            s.c.end()
+            s.c.begin(s.params, 1)
+            s.c.u(0)
+            s.c.u(0)
+            s.c.u(s.stride.to_u32())
+            s.c.u(0)
+            s.c.u(0)
+            s.c.end()
+            s.c.flush_fd(g.1)?
+            s.c.begin(s.params, 2)
+            s.c.u(s.width.to_u32())
+            s.c.u(s.height.to_u32())
+            s.c.u(s.card_format)
+            s.c.u(0)
+            s.c.end()
+            let until = std.sys.Clock.now() + blooddesk.sys.ms(2000)
+            while !s.params_done && std.sys.Clock.now() < until { s.pump(200)? }
+            s.destroy(s.params, 0)
+            s.params = 0
+            if s.buffer != 0 { return }
+        }
+        s.dmabuf = 0
+        s.drop_buffer()
+    }
+    s.buffer_file = blooddesk.sys.shared_file(size)?
+    let pool = s.c.new_id()
+    s.c.begin(s.shm, 0)
+    s.c.u(pool)
+    s.c.u(size.to_u32())
+    s.c.end()
+    s.c.flush_fd(s.buffer_file)?
+    s.buffer = s.c.new_id()
+    s.c.begin(pool, 0)
+    s.c.u(s.buffer)
+    s.c.u(0)
+    s.c.u(s.width.to_u32())
+    s.c.u(s.height.to_u32())
+    s.c.u(s.stride.to_u32())
+    s.c.u(s.format)
+    s.c.end()
+    s.destroy(pool, 1)
+}
+
+fn Session.drop_buffer(mut s: Session) needs { blooddesk.sys.Sys } {
+    if s.buffer != 0 { s.destroy(s.buffer, 0) }
+    if s.buffer_file >= 0 { let _ = blooddesk.sys.Sys.close(s.buffer_file) }
+    if s.buffer_card >= 0 { let _ = blooddesk.sys.Sys.close(s.buffer_card) }
+    s.buffer = 0
+    s.buffer_file = -1
+    s.buffer_card = -1
+}
+
+/// Tells the kernel we start (or stop) reading what the graphics card drew. Starting waits until
+/// the drawing is finished.
+fn Session.sync_card(s: Session, start: bool) needs { blooddesk.sys.Sys } {
+    if s.buffer_card >= 0 {
+        let _ = blooddesk.sys.Sys.ioctl_sync(s.buffer_card, 0x40086200, blooddesk.sys.DmabufSync { flags: if start { 1 } else { 5 } })
+    }
+}
+
+// --- pointer ---
+
+fn stamp() -> u32 needs { std.sys.Clock } { (std.sys.Clock.now() / 1000000).to_u32() }
+
+fn Session.pointer_frame(mut s: Session) { s.destroy(s.pointer, 4) }
+
+/// Queues a jump to (x, y) on a `w` x `h` screen.
+pub fn Session.motion(mut s: Session, x: u32, y: u32, w: u32, h: u32) needs { std.sys.Clock } {
+    s.c.begin(s.pointer, 1)
+    s.c.u(stamp())
+    s.c.u(x)
+    s.c.u(y)
+    s.c.u(w)
+    s.c.u(h)
+    s.c.end()
+    s.pointer_frame()
+}
+
+/// Queues a button press or release. Codes are Linux `BTN_*` numbers.
+pub fn Session.button(mut s: Session, code: u32, down: bool) needs { std.sys.Clock } {
+    s.c.begin(s.pointer, 2)
+    s.c.u(stamp())
+    s.c.u(code)
+    s.c.u(if down { 1 } else { 0 })
+    s.c.end()
+    s.pointer_frame()
+}
+
+/// Queues one wheel notch. `axis` 0 is vertical, 1 horizontal; `steps` is 1 or -1.
+pub fn Session.wheel(mut s: Session, axis: u32, steps: i32) needs { std.sys.Clock } {
+    s.c.begin(s.pointer, 5)
+    s.c.u(0)
+    s.c.end()
+    s.c.begin(s.pointer, 7)
+    s.c.u(stamp())
+    s.c.u(axis)
+    s.c.i(steps * 15 * 256)
+    s.c.i(steps)
+    s.c.end()
+    s.pointer_frame()
+}
+
+// --- keyboard ---
+
+fn Session.send_keymap(mut s: Session) needs { blooddesk.sys.Sys, std.Unsafe } fails { blooddesk.sys.Fail } {
+    let text = blooddesk.keys.KEYMAP
+    let fd = blooddesk.sys.shared_file(text.len() + 1)?
+    let _ = blooddesk.sys.Sys.write(fd, text)
+    s.c.begin(s.keyboard, 0)
+    s.c.u(1)
+    s.c.u((text.len() + 1).to_u32())
+    s.c.end()
+    s.c.flush_fd(fd)?
+    let _ = blooddesk.sys.Sys.close(fd)
+}
+
+pub fn Session.set_mods(mut s: Session, mods: u32) {
+    if s.mods == mods { return }
+    s.mods = mods
+    s.c.begin(s.keyboard, 2)
+    s.c.u(mods)
+    s.c.u(0)
+    s.c.u(0)
+    s.c.u(0)
+    s.c.end()
+}
+
+/// Queues a key press or release. Codes are Linux `KEY_*` numbers.
+pub fn Session.key(mut s: Session, code: u32, down: bool) needs { std.sys.Clock } {
+    s.c.begin(s.keyboard, 1)
+    s.c.u(stamp())
+    s.c.u(code)
+    s.c.u(if down { 1 } else { 0 })
+    s.c.end()
+}
+
+// --- clipboard ---
+
+/// Puts `text` on the desktop's clipboard. `clip_reads` counts how often it was read since.
+pub fn Session.offer_text(mut s: Session, text: str) {
+    s.offer_bytes(std.bytes.of_str(text), TEXT_TYPES)
+}
+
+pub fn Session.offer_bytes(mut s: Session, move data: Vec<u8>, types: [str]) {
+    let old = s.source
+    let id = s.c.new_id()
+    s.c.begin(s.data_manager, 0)
+    s.c.u(id)
+    s.c.end()
+    for t in types {
+        s.c.begin(id, 0)
+        s.c.s(t)
+        s.c.end()
+    }
+    s.c.begin(s.device, 0)
+    s.c.u(id)
+    s.c.end()
+    if old != 0 { s.destroy(old, 1) }
+    s.source = id
+    s.clip = move data
+    s.clip_reads = 0
+    s.clip_failed = false
+}
+
+pub fn Session.clear_clipboard(mut s: Session) {
+    s.c.begin(s.device, 0)
+    s.c.u(0)
+    s.c.end()
+}
+
+/// Reads what someone else put on the clipboard, as one of `offer_types`.
+pub fn Session.receive(mut s: Session, mime: str) -> Vec<u8> needs { blooddesk.sys.Sys, std.Unsafe } fails { blooddesk.sys.Fail } {
+    let p = blooddesk.sys.PipeFds { read: -1, write: -1 }
+    s.c.flush()?
+    if blooddesk.sys.Sys.pipe2(mut p, 0x80000) < 0 { fail blooddesk.sys.die("cannot create a pipe") }
+    s.c.begin(s.offer, 0)
+    s.c.s(mime)
+    s.c.end()
+    s.c.flush_fd(p.write)?
+    let _ = blooddesk.sys.Sys.close(p.write)
+    let data = blooddesk.sys.read_all(p.read, 64000000, 3000)
+    let _ = blooddesk.sys.Sys.close(p.read)
+    data
+}

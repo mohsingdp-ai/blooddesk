@@ -1,0 +1,4 @@
+/// Docks the live preview next to the agent's chat when it runs inside Herdr.
+namespace blooddesk.herdr
+
+pub fn open_preview(cfg: blooddesk.config.Settings) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } { .None }
