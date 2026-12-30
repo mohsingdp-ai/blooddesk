@@ -51,6 +51,23 @@ agentdesk spends most of its time in fixed pauses and in starting helper program
 `bench/compare/bench.py` measures both tools on the same tasks, and `bench/compare/reliable.py`
 counts lost input and stale pictures on fast and slow applications.
 
+Medians in ms of 15 rounds on native Wayland, on one laptop. All 1080 results, X11 included, were correct.
+
+| Task | agentdesk | agentdesk, pauses off | blooddesk | blooddesk, no picture |
+|---|---|---|---|---|
+| Screenshot | 78 | 80 | 9 | |
+| Click | 800 | 179 | 88 | 10 |
+| Click a field, type symbols | 1465 | 421 | 129 | 30 |
+| Click a field, type Urdu | 1248 | 419 | 472 | 8 |
+| Scroll | 904 | 265 | 70 | 5 |
+| Ctrl+S that shows nothing | 529 | 137 | 536 | 3 |
+| Form, 6 calls | 4362 | 1198 | 1243 | 44 |
+| Form, one `batch` | | | 495 | 47 |
+
+When nothing visible changes, or only the control that was clicked, blooddesk waits `settle_ms` for a
+late result. That is why some rows with a picture gain nothing over agentdesk with its pauses off,
+which returned an outdated picture in every test with a slow application.
+
 ## What the reply tells the agent
 
 | Text | Meaning |
@@ -84,4 +101,5 @@ timer or the network answers. For that, the `wait_for_change` action waits for t
 ```sh
 BLOOD_CC=$PWD/tools/clang blood test
 python3 bench/compare/bench.py bin/blooddesk wayland 15 out.jsonl && python3 bench/compare/sum.py out.jsonl
+python3 bench/compare/cycles.py bin/blooddesk 10 busy    # counts crashes left by starting and stopping
 ```

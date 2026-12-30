@@ -75,7 +75,7 @@ def main():
                     # GTK reports replacing selected text as emptying it first.
                     got = [(e['e'], e['v']) for e in rows[n:] if e['v'] != '']
                     text = r['content'][0]['text']
-                    fresh = None if name == 'burst' else colour == COLOURS[rows[-1]['n'] % 7]
+                    fresh = None if name == 'burst' else colour == COLOURS[rows[-1].get('n', 0) % 7]
                     # Timers and helpers may finish out of order.
                     landed = sorted(map(str, got)) == sorted(map(str, want))
                     honest = fresh is not False or any(s in text for s in ('still', 'Nothing visible', 'busy', 'so far'))
