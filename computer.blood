@@ -92,7 +92,9 @@ pub fn Computer.wake(mut c: Computer, on: bool) needs { blooddesk.sys.Sys, std.s
     if c.awake == on { return }
     c.awake = on
     let hz: u64 = if on { 960 } else { 60 }
-    blooddesk.hypr.eval(c.instance, blooddesk.hypr.screen_rule(c.width, c.height, hz))?
+    // Applications wait for the desktop's next frame before they draw again. With nothing to redraw it
+    // would leave them waiting, so keep its frames coming.
+    blooddesk.hypr.eval(c.instance, "${blooddesk.hypr.screen_rule(c.width, c.height, hz)} hl.config({ debug = { vfr = ${!on} } })")?
 }
 
 fn focused_pid(c: Computer) -> i64 needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {

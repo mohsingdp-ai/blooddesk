@@ -156,9 +156,9 @@ pub fn start(cfg: blooddesk.config.Settings) -> State needs { blooddesk.sys.Sys,
     fail problem
 }
 
-/// Turns off the fades of GTK applications on X11, which only delay the picture of a result. Those
-/// on Wayland follow the user's own setting, as does everyone who set this in settings.ini.
-fn calm_gtk(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+/// Turns off the fades of GTK applications, which only delay the picture of a result. On X11 they
+/// read settings.ini, on Wayland the user's own settings, over which one locked value is laid.
+fn calm_gtk(dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let base = "$dir/config"
     try {
         for v in ["gtk-3.0", "gtk-4.0"] {
@@ -166,7 +166,20 @@ fn calm_gtk(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
             std.sys.Fs.write("$base/$v/settings.ini", std.bytes.of_str("[Settings]\ngtk-enable-animations=0\n"))?
         }
     } catch { _ => return "" }
-    "export XDG_CONFIG_DIRS=${blooddesk.shell.quote("$base:${std.sys.Env.var_non_empty("XDG_CONFIG_DIRS") ?? "/etc/xdg"}")}; "
+    let out = "export XDG_CONFIG_DIRS=${blooddesk.shell.quote("$base:${std.sys.Env.var_non_empty("XDG_CONFIG_DIRS") ?? "/etc/xdg"}")}; "
+    // Someone with a settings profile of their own keeps it.
+    if std.sys.Env.var_non_empty("DCONF_PROFILE").is_some() || (std.sys.Fs.exists("/etc/dconf/profile/user") ?? true) { return out }
+    let keys = "$dir/dconf"
+    try {
+        std.sys.Fs.make_dir_all("$keys/keys/locks")?
+        std.sys.write_text("$keys/keys/calm", "[org/gnome/desktop/interface]\nenable-animations=false\n")?
+        std.sys.write_text("$keys/keys/locks/calm", "/org/gnome/desktop/interface/enable-animations\n")?
+        std.sys.write_text("$keys/profile", "user-db:user\nfile-db:$keys/calm.db\n")?
+        if blooddesk.shell.run(["dconf", "compile", "$keys/calm.db", "$keys/keys"], 5).ok {
+            out.push("export DCONF_PROFILE=${blooddesk.shell.quote("$keys/profile")}; ")
+        }
+    } catch { _ => {} }
+    out
 }
 
 fn launch(cfg: blooddesk.config.Settings, p: Paths) -> State needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { blooddesk.sys.Fail } {
