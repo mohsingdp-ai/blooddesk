@@ -41,6 +41,11 @@ pub struct Computer {
     /// The type of the clipboard content put aside before pasting; "none" for an empty clipboard.
     kept: str
     borrowed: bool
+    /// When a borrowed clipboard was last read, and how often by then.
+    read_at: u64
+    reads: u64
+    /// How many programs read everything that is copied, such as a clipboard history. Unknown at first.
+    watchers: Option<u64>
 }
 
 /// How the screen reacted to an action.
@@ -80,14 +85,16 @@ pub fn Computer.open_real(instance: str, move cfg: blooddesk.config.Settings, po
     c.access.real = true
     c.geo = blooddesk.hypr.Geo { x: screen.x, y: screen.y, k }
     c.access.geo = c.geo
+    c.access.scale = screen.pixels.to_f64() / screen.width.to_f64()
     if polite { c.hands = blooddesk.real.Hands.open() }
     c.screen.push(move screen)
     c.look()?
     c
 }
 
-pub fn Computer.close(mut c: Computer) needs { blooddesk.sys.Sys, std.sys.Clock } {
+pub fn Computer.close(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } {
     c.let_go()
+    c.repay_now()
     c.s.c.flush() catch { _ => {} }
     c.hands.close()
     c.access.close()
@@ -102,7 +109,7 @@ fn Computer.around(instance: str, move s: blooddesk.session.Session, move cfg: b
         awake: false,
         encoder: blooddesk.png.Encoder.new(), clicked: (-100, -100), tree_root: 0, tree: [], tree_at: 0, access: blooddesk.access.Access.new(), told: [],
         screen: [], real: false, geo: blooddesk.hypr.Geo {}, hands: blooddesk.real.Hands { files: [], last: 0.0, escape: 0.0 }, began: 0.0, acted: 0.0,
-        held: false, kept: "", borrowed: false,
+        held: false, kept: "", borrowed: false, read_at: 0, reads: 0, watchers: .None,
     }
 }
 
@@ -121,7 +128,6 @@ const PATIENCE: f64 = 15.0
 /// while the agent works, or shortly after, stops it until the user lets it go on.
 pub fn Computer.give_way(mut c: Computer, first: bool) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
     if !c.real { return }
-    if first && blooddesk.real.locked(c.instance)? { fail blooddesk.sys.die("the user's screen is locked") }
     let start = blooddesk.desk.wall()
     loop {
         c.hands.look()
@@ -497,6 +503,7 @@ pub fn Computer.wait_for(mut c: Computer, text: str, seconds: f64) -> Option<u64
         if there { return .Some(spent / 1000000) }
         if spent >= limit { return .None }
         c.s.pump(30)?
+        c.repay()
     }
 }
 
@@ -630,6 +637,11 @@ pub fn Computer.press(mut c: Computer, combos: str) needs { blooddesk.sys.Sys, s
         if !first { c.ready()? }
         first = false
         let k = blooddesk.keys.parse(combo)?
+        // Pasting by shortcut means the user's clipboard, not the text we just entered through it.
+        if c.borrowed && (match k.key { .Some(s) => s.code == 47 || s.code == 110, .None => false }) {
+            c.repay_now()
+            c.returned()?
+        }
         if k.key is .None && !k.name.is_empty() {
             // Not on a US keyboard: let Hyprland find it on the desktop's layout.
             let mods = ""
@@ -648,24 +660,27 @@ pub enum Typed { Pasted, Keyed, Ignored }
 /// text. Line breaks press Return. Applications that never ask get ASCII text key by key.
 /// On the user's screen short ASCII text always goes key by key, which leaves their clipboard alone.
 pub fn Computer.type_text(mut c: Computer, text: str) -> Typed needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
-    let r = try c.enter(text)
-    c.give_back()
-    match r {
-        .Ok(how) => how,
-        .Err(e) => fail e,
+    defer c.read_at = std.sys.Clock.now()
+    c.enter(text)?
+}
+
+/// Waits until the clipboard holds something other than our text.
+fn Computer.returned(mut c: Computer) -> bool needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    let until = std.sys.Clock.now() + blooddesk.sys.ms(300)
+    while c.s.offer_types.contains(blooddesk.session.OURS) {
+        if std.sys.Clock.now() > until { return false }
+        c.s.pump(5)?
     }
+    true
 }
 
 /// Puts the user's clipboard content aside before the first paste.
 fn Computer.borrow_clipboard(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
-    if c.borrowed { return }
+    // Unless someone copied something since: that is the user's clipboard now.
+    if c.borrowed && c.s.source != 0 { return }
     c.borrowed = true
     // The last content may not be back yet. It is still in its file then.
-    let until = std.sys.Clock.now() + blooddesk.sys.ms(300)
-    while c.s.offer_types.contains(blooddesk.session.OURS) {
-        if std.sys.Clock.now() > until { return }
-        c.s.pump(5)?
-    }
+    if !c.returned()? { return }
     c.kept = "none"
     if c.s.offer == 0 || c.s.offer_types.is_empty() { return }
     let kind = c.s.offer_types[0].clone()
@@ -680,10 +695,40 @@ fn Computer.borrow_clipboard(mut c: Computer) needs { blooddesk.sys.Sys, std.Uns
     c.kept = "${if secret { "--sensitive " } else { "" }}-t ${blooddesk.shell.quote(kind)}"
 }
 
+/// How long an application may take to read the clipboard again. Chromium reads it twice for one paste
+/// and inserts what it got the second time.
+const LEND: u64 = 500
+
+/// Milliseconds until the user's clipboard is due back, if we have it.
+pub fn Computer.owes(mut c: Computer) -> Option<u64> needs { std.sys.Clock } {
+    if !c.borrowed { return .None }
+    let now = std.sys.Clock.now()
+    if c.s.clip_reads != c.reads {
+        c.reads = c.s.clip_reads
+        c.read_at = now
+    }
+    let spent = (now - c.read_at) / 1000000
+    .Some(if spent < LEND { LEND - spent } else { 0 })
+}
+
+/// Gives the user their clipboard back when that is due.
+pub fn Computer.repay(mut c: Computer) needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Env } {
+    if c.owes() == .Some(0) { c.give_back() }
+}
+
+/// Waits until it is due, and gives it back.
+fn Computer.repay_now(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } {
+    while c.owes() is .Some(n) {
+        if n == 0 { c.give_back() } else { c.s.pump(std.num.min(n, 20).to_i32()) catch { _ => return } }
+    }
+}
+
 /// Gives the user their clipboard back. A program of its own holds it, so it outlives us.
 fn Computer.give_back(mut c: Computer) needs { blooddesk.sys.Sys, std.sys.Env } {
     if !c.borrowed { return }
     c.borrowed = false
+    // Something else was copied meanwhile. That stays.
+    if c.s.source == 0 { return }
     if c.kept == "none" || c.kept.is_empty() {
         c.s.clear_clipboard()
         c.s.c.flush() catch { _ => {} }
@@ -751,7 +796,14 @@ fn Computer.paste(mut c: Computer, line: str) -> bool needs { blooddesk.sys.Sys,
         c.look()?
         std.mem.swap(mut c.prev, mut c.now)
     }
+    if c.real {
+        // Let a clipboard history read first, so that its reading is not taken for the application's.
+        let until = std.sys.Clock.now() + blooddesk.sys.ms(60)
+        while std.sys.Clock.now() < until && (match c.watchers { .Some(n) => c.s.clip_reads < n, .None => true }) { c.s.pump(2)? }
+        if c.watchers is .None { c.watchers = .Some(c.s.clip_reads) }
+    }
     c.s.clip_reads = 0
+    c.reads = 0
     if terminal { c.stroke([ctrl, shift], v)? } else { c.stroke([ctrl], v)? }
     let start = std.sys.Clock.now()
     let idle_since = start
@@ -795,6 +847,7 @@ pub fn Computer.wait_for_change(mut c: Computer, seconds: f64) -> Outcome needs 
             return out
         }
         c.s.pump(8)?
+        c.repay()
     }
     Outcome {}
 }

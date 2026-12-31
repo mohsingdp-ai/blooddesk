@@ -2,7 +2,8 @@
 
 A private desktop for AI agents on Omarchy and Hyprland, written in
 [Blood](https://blood-lang.org). The agent gets its own screen, cursor, keyboard and clipboard. Your
-mouse and windows are never touched.
+mouse and windows are never touched, unless you choose to let it work on
+[your real screen](#on-your-real-screen).
 
 blooddesk is a rewrite of [agentdesk](https://github.com/enricofranke/omarchy-computer-use) (MIT, by
 Enrico Franke). It keeps the design, tool names, roles and most settings, and replaces the parts
@@ -73,6 +74,33 @@ From a terminal: `blooddesk start`, `blooddesk toggle`, `blooddesk takeover`, `b
 `blooddesk watch`, `blooddesk stop`. `blooddesk --help` lists the rest.
 
 `skills/computer-use` teaches an agent the workflow. `manifest.json` and `omarchy/` hold a bar button.
+
+## On your real screen
+
+```sh
+claude mcp add blooddesk-real -- ~/.local/bin/blooddesk mcp --real
+```
+
+With `--real`, or the setting `screen` at `real`, the agent uses your screen as you do: the apps and
+windows you have open, your logged-in accounts, your cursor. Nothing has to start first.
+
+- **You come first.** While you type or move the mouse the agent waits until you pause for 0.6 s. When you
+  touch anything in the middle of a batch, the remaining steps are not done.
+- **Escape stops it**, while it works and up to 10 seconds after. It stays stopped until you tell the agent
+  to go on, or run `blooddesk release`.
+- Your clipboard is put back half a second after the agent pasted something, as plain text or as an image. Short
+  English text is typed as keys and does not touch it.
+- It does nothing while your screen is locked or off.
+
+To notice your hands, blooddesk reads `/dev/input`, which needs your user in the group `input`. It looks only
+at when a key, button or finger moved, and whether the key was Escape. Without that group it cannot
+give way and Escape does not stop it; `blooddesk doctor` tells.
+
+Everything the agent can do there, it does as you. Give it a role with fewer permissions when that is too
+much. Rotated screens are not supported, and restoring the clipboard needs `wl-copy`.
+
+Chromium applications describe their controls only when started with `--force-renderer-accessibility`, or while a
+screen reader is on. Without that, `read` and names find little in them; pictures and coordinates work.
 
 ## Why it is faster
 
@@ -193,5 +221,6 @@ python3 bench/compare/bench.py bin/blooddesk wayland 15 out.jsonl && python3 ben
 python3 bench/compare/web.py bin/blooddesk 5             # counts unfinished pictures of Chromium
 python3 bench/compare/term.py 10 bin/blooddesk           # types files into foot and Alacritty
 python3 bench/compare/whole.py OLD NEW 5                 # calls, pictures and time of whole tasks
+python3 bench/compare/real.py bin/blooddesk 10            # real-screen mode, on a hidden stand-in for your desktop
 python3 bench/compare/cycles.py bin/blooddesk 10 busy    # counts crashes left by starting and stopping
 ```

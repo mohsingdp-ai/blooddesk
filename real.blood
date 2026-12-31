@@ -4,9 +4,9 @@ namespace blooddesk.real
 
 pub fn wanted(cfg: blooddesk.config.Settings) -> bool { cfg.text("screen") == "real" }
 
-/// One screen of the user's desktop, in the desktop's own units.
+/// One screen of the user's desktop, in the desktop's own units. `pixels` is its width in real ones.
 @derive(Eq)
-pub struct Screen { name: str, x: i64, y: i64, width: u64, height: u64 }
+pub struct Screen { name: str, x: i64, y: i64, width: u64, height: u64, pixels: u64 }
 
 /// The longest side of a picture. Models shrink larger ones by themselves, and then miss.
 const LONGEST: u64 = 1568
@@ -18,25 +18,28 @@ pub fn Screen.picture(s: Screen) -> (u64, u64) {
     (s.width * LONGEST / long, s.height * LONGEST / long)
 }
 
-/// The screen the user is on.
+/// The screen the user is on. Fails while it is locked or off.
 pub fn screen(instance: str) -> Screen needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    if locked(instance)? { fail blooddesk.sys.die("the user's screen is locked; only they can unlock it") }
     let text = blooddesk.hypr.ask(instance, "j/monitors")?
     try {
         let list = std.json.Cursor.new(text)
         while list.next_elem()? is .Some(m) {
             if !m.bool_or("focused", false)? { continue }
+            if !m.bool_or("dpmsStatus", true)? { fail blooddesk.sys.die("the user's screen is switched off") }
             if m.i64_or("transform", 0)? != 0 { fail blooddesk.sys.die("rotated screens are not supported") }
             let scale = m.f64_or("scale", 1.0)?
             return Screen {
                 name: m.str_or("name", "")?, x: m.i64_or("x", 0)?, y: m.i64_or("y", 0)?,
                 width: (m.u64_or("width", 0)?.to_f64() / scale + 0.5).to_u64(), height: (m.u64_or("height", 0)?.to_f64() / scale + 0.5).to_u64(),
+                pixels: m.u64_or("width", 0)?,
             }
         }
     } catch { std.json.Bad { .. } => fail blooddesk.sys.die("unexpected answer from Hyprland"), blooddesk.sys.Fail { msg } => fail blooddesk.sys.die(msg) }
     fail blooddesk.sys.die("no screen has the focus")
 }
 
-pub fn locked(instance: str) -> bool needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+fn locked(instance: str) -> bool needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
     std.json.Cursor.new(blooddesk.hypr.ask(instance, "j/locked")?).bool_or("locked", false) catch { _ => false }
 }
 
@@ -146,7 +149,7 @@ test "keys, movement and touches count, reports and lights do not, and Escape on
 }
 
 test "pictures keep the screen's shape and stay within what models read" {
-    let s = Screen { name: "a", x: 0, y: 0, width: 1536, height: 864 }
+    let s = Screen { name: "a", x: 0, y: 0, width: 1536, height: 864, pixels: 1920 }
     assert s.picture() == (1536, 864)
     assert (Screen { width: 2560, height: 1440, ..s }).picture() == (1568, 882)
 }

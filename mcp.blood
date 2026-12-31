@@ -188,6 +188,7 @@ pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, show: Show) -> 
                 let until = std.sys.Clock.now() + (std.num.clamp(a.seconds, 0.0, 30.0) * 1000000000.0).to_u64()
                 while std.sys.Clock.now() < until {
                     c.s.pump(std.num.min(100, (until - std.sys.Clock.now()) / 1000000 + 1).to_i32())?
+                    c.repay()
                 }
                 reply.text.push("Waited.")
             }

@@ -101,7 +101,7 @@ fn Server.role(s: Server) -> blooddesk.roles.Role fails { blooddesk.sys.Fail } {
 }
 
 /// Drops the connection to a desktop that is gone.
-fn Server.forget(mut s: Server) needs { blooddesk.sys.Sys, std.sys.Clock } {
+fn Server.forget(mut s: Server) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } {
     if s.computer.is_empty() { return }
     s.computer[0].close()
     s.computer.clear()
@@ -474,11 +474,16 @@ pub fn serve(role: str, real: bool) needs { blooddesk.sys.Sys, std.Unsafe, std.s
     let looks: u64 = 0
     let checked = answered
     while true {
+        let owes: Option<u64> = if s.computer.is_empty() { .None } else {
+            s.computer[0].repay()
+            s.computer[0].owes()
+        }
         let desk = if s.computer.is_empty() { -1 } else { s.computer[0].s.c.fd }
         let since = (std.sys.Clock.now() - answered) / 1000000
         // After a call, look now and then whether the screen moves on by itself.
         let next = if looks < 5 && desk >= 0 { 250u64 << looks } else { 30000 }
-        let ready = blooddesk.sys.either(0, desk, (if next > since { next - since } else { 0 }).to_i32())
+        let left = if next > since { next - since } else { 0 }
+        let ready = blooddesk.sys.either(0, desk, std.num.min(left, owes ?? left).to_i32())
         if ready.1 && !upkeep(mut s.computer[0], .Read) { s.forget() }
         if ready.0 {
             let n = blooddesk.sys.Sys.read(0, mut chunk)
@@ -534,7 +539,7 @@ fn newline(b: std.bytes.Bytes, from: u64) -> Option<u64> {
     .None
 }
 
-fn Server.stop_when_idle(mut s: Server) needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+fn Server.stop_when_idle(mut s: Server) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     if s.real { return }
     let minutes = s.cfg.int("idle_stop_minutes")
     let .Some(st) = blooddesk.desk.state() else { return }

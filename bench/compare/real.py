@@ -10,6 +10,8 @@ from pathlib import Path
 from bench import SYM, URDU
 from standin import HERE, RUN, StandIn
 
+PAGE = '''<!doctype html><meta charset=utf-8><title>RealPage</title><style>input,button{display:block;margin:14px;width:300px;padding:8px}</style>
+<label>Name <input id=n></label><label>City <input id=c></label><button onclick="o.textContent='Thanks '+n.value+', '+c.value">Place order</button><p id=o>Nothing</p>'''
 bad = 0
 def check(name, ok, note=''):
     global bad; bad += not ok
@@ -75,17 +77,27 @@ def main():
         threading.Timer(.05, st.user).start(); t.call('batch', steps=[dict(action='wait', duration=.2), dict(action='mouse_move', coordinate=[500, 500])], reply='none'); time.sleep(.8)
         r = call(action='left_click', target='Add one'); check('clicks work after a stopped drag', not r.get('isError'), text(r)[:80])
 
-        # The clipboard.
+        # The clipboard, with a history that reads every copy, as Omarchy has.
+        seen = Path('/tmp/real-history.log'); seen.write_text(''); script = RUN / 'history.sh'; script.write_text(f'echo "$CLIPBOARD_STATE $(cat)" >> {seen}')
+        st.run(f'wl-paste --type text --watch sh {script}'); time.sleep(.3)
         st.copy('the user copied this'); time.sleep(.2)
         call(action='fill', target='Name field', text='plain text', reply='none'); check('short text leaves the clipboard alone', a.last('name') == 'plain text' and st.paste() == 'the user copied this')
         wrong = kept = 0
         for i in range(rounds):
             st.copy(f'copy {i} ہے'); time.sleep(.05)
             r = call(action='fill', target='Email field', text=f'{URDU} {i}', reply='none'); wrong += a.last('mail') != f'{URDU} {i}'
-            time.sleep(.15); kept += st.paste() == f'copy {i} ہے'
+            time.sleep(.75); kept += st.paste() == f'copy {i} ہے'
         check('Urdu arrives and the clipboard comes back', wrong == 0 and kept == rounds, f'{rounds - wrong} and {kept} of {rounds}')
         for i in range(rounds): r = t.call('batch', steps=[dict(action='fill', target=f, text=f'{URDU}{i}{k}') for k, f in enumerate(['Name field', 'Email field'] * 2)], reply='none')
-        time.sleep(.2); check('also when pasting many times in a row', a.last('mail') == f'{URDU}{rounds - 1}3' and st.paste() == f'copy {rounds - 1} ہے', repr(st.paste()))
+        time.sleep(.75); check('also when pasting many times in a row', a.last('mail') == f'{URDU}{rounds - 1}3' and st.paste() == f'copy {rounds - 1} ہے', repr(st.paste()))
+
+        call(action='fill', target='Email field', text=URDU, reply='none'); st.copy('copied right after'); time.sleep(.75)
+        check('what the user copies right after stays', st.paste() == 'copied right after', repr(st.paste()))
+        t.call('batch', steps=[dict(action='fill', target='Email field', text=URDU), dict(action='left_click', target='Name field'), dict(action='key', text='ctrl+a'), dict(action='key', text='ctrl+v')], reply='none'); time.sleep(.2)
+        check("ctrl+v pastes the user's clipboard", (a.last('mail'), a.last('name')) == (URDU, 'copied right after'), repr(a.last('name')))
+        lines = [l for l in seen.read_text().splitlines() if URDU in l]; check('the history is told not to keep ours', lines and all(l.startswith('sensitive') for l in lines), f'{len(lines)} reads')
+        r = t.call('batch', steps=[dict(action='left_click', target='I agree'), dict(action='type', text=URDU)], reply='none'); check('says so when nothing took the text', r.get('isError'), text(r)[:120])
+        st.copy(f'copy {rounds - 1} ہے'); time.sleep(.2)
 
         # Symbols, key by key.
         wrong = 0
@@ -106,6 +118,31 @@ def main():
             got = (x.last('name'), x.last('mail'), x.last('click')); wrong += got != (v, f'{URDU}{i}', n + 1)
             if got != (v, f'{URDU}{i}', n + 1) and wrong < 3: print('    ', got, v, n, text(r))
         check('X11 application', wrong == 0, f'{wrong} wrong of {rounds}')
+
+        # By name: Chromium, and X11 applications that Omarchy leaves unscaled, give positions in real pixels.
+        def by_name(app, title):
+            t.call('windows', action='focus', window=title); wrong = 0
+            for i in range(rounds):
+                n = app.last('click') or 0; v = f'n{i} aBc'
+                t.call('batch', steps=[dict(action='fill', target='Name field', text=v), dict(action='left_click', target='Add one')], reply='none'); time.sleep(.15)
+                wrong += (app.last('name'), app.last('click')) != (v, n + 1)
+            return wrong
+        wrong = by_name(x, 'RealXeleven'); check('X11 application by name', wrong == 0, f'{wrong} wrong of {rounds}')
+        st.eval('hl.config({ xwayland = { force_zero_scaling = true } })'); z = App(st, 'x11', 'RealUnscaled'); wrong = by_name(z, 'RealUnscaled')
+        check('unscaled X11 application by name', wrong == 0, f"{wrong} wrong of {rounds}, window {[c for c in st.clients() if c['title'] == 'RealUnscaled'][0]['size']}")
+        st.eval('hl.dispatch(hl.dsp.window.close())'); time.sleep(.3); st.eval('hl.config({ xwayland = { force_zero_scaling = false } })')
+        page = Path('/tmp/real-page.html'); page.write_text(PAGE)
+        for kind, size in (('tiled', None), ('floating', (740, 620))):
+            st.run(f'chromium --user-data-dir={RUN}/chromium --no-first-run --ozone-platform=wayland --password-store=basic --force-renderer-accessibility --new-window {page.as_uri()}', 'RealPage'); time.sleep(1)
+            if size: st.eval('hl.dispatch(hl.dsp.window.float({ action = "on" }))'); st.eval(f'hl.dispatch(hl.dsp.window.resize({{ x = {size[0]}, y = {size[1]} }}))'); st.eval('hl.dispatch(hl.dsp.window.move({ x = 333, y = 111 }))'); time.sleep(.5)
+            wrong = 0
+            for i in range(rounds):
+                r = t.call('batch', steps=[dict(action='fill', target='Name', text=f'n{i}'), dict(action='fill', target='City', text=f'{URDU}{i}'), dict(action='left_click', target='Place order'), dict(action='wait_for', text=f'Thanks n{i}, {URDU}{i}', duration=2)], reply='text')
+                wrong += bool(r.get('isError')) or f'Thanks n{i}, {URDU}{i}' not in text(r)
+                if wrong == 1: print('    ', text(r)[:300].replace('\n', ' | '))
+            box = [c for c in st.clients() if 'RealPage' in c['title']][0]
+            check(f'Chromium by name, {kind}', wrong == 0, f"{wrong} wrong of {rounds}, at {box['at']} size {box['size']}")
+            st.eval('hl.dispatch(hl.dsp.window.close())'); time.sleep(1)
 
         # Both windows are at the same place; focus must bring the right one to the front.
         n, m = a.last('click'), x.last('click')
@@ -136,6 +173,8 @@ def main():
         check('a second screen', b.last('click') == 1 and b.last('name') == 'second', size + ' ' + text(r)[:80])
         w = [w for w in json.loads(text(t.call('windows', action='list')))['windows'] if w['title'] == 'RealSecond'][0]
         r = call(action='left_click', coordinate=[round(w['x'] + (58 + 0) * 1568 / 2560), round(w['y'] + 113 * 1568 / 2560)]); check('by position too', b.last('click') == 2, text(r)[:60])
+        st.ctl('dispatch', 'hl.dsp.dpms({ action = "off" })'); time.sleep(.3)
+        r, ms = timed(lambda: call(action='left_click', target='Add one')); check('says at once that the screen is off', 'switched off' in text(r) and ms < 100, f'{ms:.0f} ms')
         t.close()
         check('the clipboard outlives the agent', st.paste().startswith('copy'), repr(st.paste()))
         check('the desktop outlives the agent', len(st.clients()) == 4)

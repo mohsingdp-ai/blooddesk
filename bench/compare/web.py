@@ -1,6 +1,8 @@
 """Counts pictures that Chromium had not finished: each is compared with one taken 0.8 s later.
 
-  python3 web.py PATH/TO/blooddesk ROUNDS
+  python3 web.py PATH/TO/blooddesk ROUNDS [real]
+
+real does it in real-screen mode, on a stand-in for the user's desktop with an ordinary Chromium.
 """
 import base64, collections, statistics, sys, tempfile, time
 from pathlib import Path
@@ -32,12 +34,15 @@ def differs(a, b):
 
 def main():
     page = Path(tempfile.gettempdir()) / 'webfresh.html'; page.write_text(PAGE)
-    t = Tool([sys.argv[1], 'mcp'], dict(BLOODDESK_START_HIDDEN='true', BLOODDESK_IDLE_STOP_MINUTES='0', BLOODDESK_PREVIEW='false', BLOODDESK_STOP_ON_EXIT='false'))
+    real = 'real' in sys.argv
+    if real:
+        from standin import RUN, StandIn
+        st = StandIn(sys.argv[1]); st.run(f'chromium --user-data-dir={RUN}/chromium --no-first-run --ozone-platform=wayland --password-store=basic {page.as_uri()}', 'WebFresh'); time.sleep(1)
+    t = st.tool() if real else Tool([sys.argv[1], 'mcp'], dict(BLOODDESK_START_HIDDEN='true', BLOODDESK_IDLE_STOP_MINUTES='0', BLOODDESK_PREVIEW='false', BLOODDESK_STOP_ON_EXIT='false'))
     c = lambda **a: t.call('computer', **a)
     got = collections.defaultdict(list)
     try:
-        t.call('desktop', action='start')
-        t.call('open', url=page.as_uri()); time.sleep(2)
+        if not real: t.call('desktop', action='start'); t.call('open', url=page.as_uri()); time.sleep(2)
         t.call('windows', action='maximize', window='WebFresh'); time.sleep(1)
         first = Image(c(action='screenshot'))
         top = next(y for y in range(400) if first.at(1000, y) == (255, 0, 255))  # below the browser's own bars
@@ -54,7 +59,10 @@ def main():
                 a = time.monotonic(); r = do(); ms = (time.monotonic() - a) * 1000
                 time.sleep(.8); box = differs(Image(r), Image(c(action='screenshot')))
                 got[name].append((ms, box, r['content'][0]['text'].split('.', 1)[-1][-90:]))
-    finally: t.call('desktop', action='stop'); t.close()
+    finally:
+        if not real: t.call('desktop', action='stop')
+        t.close()
+        if real: st.close()
     for name, x in got.items():
         late = [y for y in x if y[1]]
         print(f"{name:7}{statistics.median(y[0] for y in x):7.0f} ms  late {len(late)}/{len(x)}", late[:2])

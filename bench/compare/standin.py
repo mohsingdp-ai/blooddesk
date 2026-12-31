@@ -47,6 +47,10 @@ class StandIn:
     def paste(s): return subprocess.run(['wl-paste', '-n'], capture_output=True, text=True, env=s.env).stdout
     def copy(s, text): subprocess.run(['wl-copy'], input=text, text=True, env=s.env, check=True)
     def close(s):
-        os.close(s.pipe); subprocess.run([s.bin, 'stop'], env=s.outer)
+        os.close(s.pipe)
+        # `stop` removes only blooddesk's own screen; Hyprland 0.57 crashes on exit when another was captured.
+        for m in json.loads(s.ctl('-j', 'monitors', 'all')):
+            if m['name'] != 'AGENT': s.ctl('output', 'remove', m['name'])
+        subprocess.run([s.bin, 'stop'], env=s.outer)
         for f in ('real-stopped', 'clipboard'): (RUN / 'blooddesk' / f).unlink(missing_ok=True)
         (RUN / 'hypr').unlink(missing_ok=True); subprocess.run(['rm', '-rf', str(RUN)])

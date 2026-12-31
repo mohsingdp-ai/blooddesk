@@ -1,11 +1,18 @@
 ---
 name: computer-use
-description: Operate graphical apps and websites on this Linux (Hyprland/Omarchy) machine through your own private desktop with the blooddesk MCP tools (computer, batch, open, windows, desktop). Use when a task needs a GUI or a real browser and no API or CLI does the job.
+description: Operate graphical apps and websites on this Linux (Hyprland/Omarchy) machine with the blooddesk MCP tools (computer, batch, open, windows, desktop), on your own private desktop or, with --real, on the user's screen. Use when a task needs a GUI or a real browser and no API or CLI does the job.
 ---
 
 # Computer use with blooddesk
 
 You have a desktop of your own, with its own cursor, keyboard and clipboard. The user keeps working on theirs.
+
+Unless the server runs with `--real`: then `desktop` offers no `start`, and you share the user's own screen, open applications and accounts. In that case:
+
+- Look first (`windows` with `list`), and use the application that is already open instead of opening another.
+- The user comes first. "The user touched the mouse or keyboard meanwhile" means the later steps were not done: look again before you go on.
+- "The user pressed Escape to stop" means stop. Ask them, and call `desktop` with `reclaim` only after they say to go on.
+- Leave windows and tabs that are not part of the task alone.
 
 ## Loop
 

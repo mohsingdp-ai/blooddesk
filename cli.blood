@@ -288,6 +288,9 @@ fn doctor() -> u8 needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.St
         if !found && t.2 { bad = 1 }
         say("${if found { "ok     " } else { "MISSING" }} ${t.0}: ${t.1}${if t.2 { "" } else { " (optional)" }}")
     }
+    let hands = blooddesk.real.Hands.open()
+    say("${if hands.files.is_empty() { "MISSING" } else { "ok     " }} /dev/input: with mcp --real, gives way to you and stops on Escape (your user must be in the group input)")
+    hands.close()
     let fast = blooddesk.sys.graphics_file(4096)
     if fast is .Some(g) {
         let _ = blooddesk.sys.Sys.close(g.0)

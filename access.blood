@@ -31,6 +31,8 @@ pub struct Access {
     /// On the user's own screen, whose bus is ours.
     real: bool
     geo: blooddesk.hypr.Geo
+    /// Real pixels per unit of the desktop on this screen.
+    scale: f64
 }
 
 const CHECKED: u64 = 4
@@ -47,7 +49,7 @@ const ROOT: str = "/org/a11y/atspi/accessible/root"
 const ACCESSIBLE: str = "org.a11y.atspi.Accessible"
 const MOST: u64 = 1200
 
-pub fn Access.new() -> Access { Access { link: [], ids: Map.new(), nodes: [], cut: false, real: false, geo: blooddesk.hypr.Geo {} } }
+pub fn Access.new() -> Access { Access { link: [], ids: Map.new(), nodes: [], cut: false, real: false, geo: blooddesk.hypr.Geo {}, scale: 1.0 } }
 
 pub fn Access.close(mut a: Access) needs { blooddesk.sys.Sys } {
     if !a.link.is_empty() { a.link[0].close() }
@@ -142,6 +144,16 @@ fn writable(role: str) -> bool {
     match role { "entry" | "text" | "text box" | "password text" | "editbar" | "spin button" | "terminal" | "combo box" | "search box" => true, _ => false }
 }
 
+fn units(n: i64, unit: f64) -> i64 { (n.to_f64() / unit).to_i64() }
+
+/// On a scaled screen unscaled X11 applications and the pages in Chromium give positions in real pixels,
+/// others in units of the desktop. Told apart by an area whose true size is known: the whole window, or
+/// the part of it that holds the page.
+fn unit_of(width: i64, height: i64, true_width: i64, true_height: i64, scale: f64) -> f64 {
+    let off = (units(width, scale) - true_width).abs() + (units(height, scale) - true_height).abs()
+    if off <= 4 { scale } else { 1.0 }
+}
+
 /// Reads the window `w`. Its controls end up in `nodes`, in reading order.
 pub fn Access.read(mut a: Access, w: blooddesk.hypr.Window) needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
     a.connect()?
@@ -185,15 +197,21 @@ fn Access.walk(mut a: Access, w: blooddesk.hypr.Window) needs { blooddesk.sys.Sy
     let todo: Vec<(str, str)> = []
     let above: Vec<u64> = []
     let frame = (0i64, 0i64)
+    let unit = 1.0
     for i in 0..seen.len() {
         if seen[i].states >> SHOWING & 1 == 0 { continue }
         let menu = seen[i].role == "window" || seen[i].role.contains("menu")
         if titled && seen[i].name != w.title && !menu { continue }
         // A window that draws its own shadow counts it in; the desktop does not.
-        if !menu { frame = (std.num.max(0, (seen[i].w - w.width) / 2), 0) }
+        if !menu {
+            unit = unit_of(seen[i].w, seen[i].h, w.width, w.height, a.scale)
+            frame = (std.num.max(0, (units(seen[i].w, unit) - w.width) / 2), 0)
+        }
         todo.push(tops[i].clone())
         above.push(std.u64.MAX)
     }
+    // The unit of each node.
+    let by: Vec<f64> = []
     while !todo.is_empty() {
         let next: Vec<(str, str)> = []
         let next_above: Vec<u64> = []
@@ -202,6 +220,13 @@ fn Access.walk(mut a: Access, w: blooddesk.hypr.Window) needs { blooddesk.sys.Sy
             let s = found[i]
             if s.states >> SHOWING & 1 == 0 { continue }
             let at = a.nodes.len()
+            let own = unit
+            if above[i] < at {
+                own = by[above[i]]
+                let p = a.nodes[above[i]]
+                if own == 1.0 && s.role.starts_with("document") { own = unit_of(s.w, s.h, p.width, p.height, a.scale) }
+            }
+            by.push(own)
             let key = "${todo[i].0}${todo[i].1}"
             let id = match a.ids.lookup(key) { .Some(n) => n, .None => {
                 let n = a.ids.len() + 1
@@ -210,7 +235,7 @@ fn Access.walk(mut a: Access, w: blooddesk.hypr.Window) needs { blooddesk.sys.Sy
             } }
             a.nodes.push(Node {
                 id, bus: todo[i].0.clone(), path: todo[i].1.clone(), role: s.role.clone(), name: s.name.trim().clone(), value: "",
-                x: w.x + s.x - frame.0 + s.w / 2, y: w.y + s.y - frame.1 + s.h / 2, width: s.w, height: s.h, states: s.states, parent: above[i],
+                x: w.x + units(s.x + s.w / 2, own) - frame.0, y: w.y + units(s.y + s.h / 2, own) - frame.1, width: units(s.w, own), height: units(s.h, own), states: s.states, parent: above[i],
             })
             for c in s.children {
                 if a.nodes.len() + next.len() >= MOST {
@@ -368,6 +393,12 @@ pub fn Node.takes_text(n: Node) -> bool { writable(n.role) || n.has(EDITABLE) }
 
 fn sample(id: u64, role: str, name: str, x: i64) -> Node {
     Node { id, bus: "", path: "", role: role.clone(), name: name.clone(), value: "", x, y: 10, width: 50, height: 20, states: 1u64 << SENSITIVE, parent: std.u64.MAX }
+}
+
+test "real pixels are told from units of the desktop" {
+    assert unit_of(1288, 922, 1030, 737, 1.25) == 1.25 && unit_of(1030, 824, 1030, 824, 1.25) == 1.0
+    // A window that counts its shadow in.
+    assert unit_of(752, 612, 700, 560, 1.25) == 1.0 && unit_of(700, 560, 700, 560, 1.0) == 1.0
 }
 
 test "names find the control that can be used, exact ones first" {
