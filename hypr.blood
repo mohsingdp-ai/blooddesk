@@ -14,6 +14,8 @@ pub struct Window {
     pid: i64
     xwayland: bool
     workspace: str
+    /// Whether its workspace is on a screen now.
+    visible: bool
     /// 0 is the focused window, 1 the one focused before it.
     recent: i64
 }
@@ -21,6 +23,34 @@ pub struct Window {
 /// Whether the box from (x0, y0) to (x1, y1) overlaps the window.
 pub fn Window.touches(w: Window, x0: i64, y0: i64, x1: i64, y1: i64) -> bool {
     x0 < w.x + w.width && x1 > w.x && y0 < w.y + w.height && y1 > w.y
+}
+
+/// How positions on the user's desktop map to positions in pictures: subtract the corner of the screen,
+/// then multiply. On a private desktop both are the same.
+@derive(Copy)
+pub struct Geo { x: i64 = 0, y: i64 = 0, k: f64 = 1.0 }
+
+fn round(v: f64) -> i64 { if v < 0.0 { 0 - (0.5 - v).to_i64() } else { (v + 0.5).to_i64() } }
+
+pub fn Geo.to_picture(g: Geo, x: i64, y: i64) -> (i64, i64) { (round((x - g.x).to_f64() * g.k), round((y - g.y).to_f64() * g.k)) }
+pub fn Geo.to_desktop(g: Geo, x: i64, y: i64) -> (i64, i64) { (round(x.to_f64() / g.k) + g.x, round(y.to_f64() / g.k) + g.y) }
+pub fn Geo.size(g: Geo, n: i64) -> i64 { round(n.to_f64() * g.k) }
+
+/// A length in the picture as one on the desktop.
+pub fn Geo.length(g: Geo, n: i64) -> i64 { round(n.to_f64() / g.k) }
+
+pub fn Geo.window(g: Geo, move w: Window) -> Window {
+    let at = g.to_picture(w.x, w.y)
+    let width = g.size(w.width)
+    let height = g.size(w.height)
+    Window { x: at.0, y: at.1, width, height, ..w }
+}
+
+test "positions survive the way to a picture and back" {
+    let g = Geo { x: 1920, y: -200, k: 0.6125 }
+    assert g.to_picture(1920, -200) == (0, 0) && g.to_picture(1820, -200) == (-61, 0)
+    assert g.to_desktop(784, 441) == (3200, 520)
+    assert Geo {}.to_picture(7, 9) == (7, 9)
 }
 
 pub fn runtime_root() -> str needs { std.sys.Env } {
@@ -65,9 +95,25 @@ pub fn lua(s: str) -> str {
 
 fn bad(e: std.json.Bad) -> blooddesk.sys.Fail { blooddesk.sys.die("unexpected answer from Hyprland") }
 
+/// The names of the workspaces the screens show now.
+fn shown_workspaces(instance: str) -> Vec<str> needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    let out: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(ask(instance, "j/monitors") catch { _ => "[]" })
+        while list.next_elem()? is .Some(m) {
+            for key in ["activeWorkspace", "specialWorkspace"] {
+                let name = m.field(key)?.str_or("name", "")?
+                if !name.is_empty() { out.push(name) }
+            }
+        }
+    } catch { e => fail bad(e) }
+    out
+}
+
 /// Mapped windows, the most recently focused first.
 pub fn windows(instance: str) -> Vec<Window> needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
     let text = ask(instance, "j/clients")?
+    let shown = shown_workspaces(instance)?
     let out: Vec<Window> = []
     try {
         let list = std.json.Cursor.new(text)
@@ -75,13 +121,14 @@ pub fn windows(instance: str) -> Vec<Window> needs { blooddesk.sys.Sys, std.sys.
             if c.bool_or("hidden", false)? || !c.bool_or("mapped", true)? { continue }
             let at = c.field("at")?
             let size = c.field("size")?
+            let space = c.field("workspace")?.str_or("name", "")?
             out.push(Window {
                 id: c.str_or("address", "")?, class: c.str_or("class", "")?, title: c.str_or("title", "")?,
                 x: at.index(0)?.as_i64()?, y: at.index(1)?.as_i64()?,
                 width: size.index(0)?.as_i64()?, height: size.index(1)?.as_i64()?,
                 floating: c.bool_or("floating", false)?, fullscreen: c.i64_or("fullscreen", 0)? != 0,
                 pid: c.i64_or("pid", 0)?, xwayland: c.bool_or("xwayland", false)?,
-                workspace: c.field("workspace")?.str_or("name", "")?,
+                visible: shown.contains(space), workspace: move space,
                 recent: c.i64_or("focusHistoryID", 0)?,
             })
         }
@@ -104,7 +151,7 @@ pub fn active(instance: str) -> Option<Window> needs { blooddesk.sys.Sys, std.sy
             width: size.index(0)?.as_i64()?, height: size.index(1)?.as_i64()?,
             floating: c.bool_or("floating", false)?, fullscreen: c.i64_or("fullscreen", 0)? != 0,
             pid: c.i64_or("pid", 0)?, xwayland: c.bool_or("xwayland", false)?,
-            workspace: "", recent: 0,
+            workspace: "", visible: true, recent: 0,
         })
     } catch { e => fail bad(e) }
 }

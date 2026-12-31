@@ -74,7 +74,7 @@ fn act(mut c: blooddesk.computer.Computer, a: Args) -> (str, Option<(i64, i64)>)
     let here: (i64, i64) = match a.at {
         .Some(p) => p,
         .None => match a.action {
-            "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" | "scroll" => blooddesk.hypr.cursor(c.instance)?,
+            "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" | "scroll" => c.pointer()?,
             _ => (0, 0),
         },
     }
@@ -87,7 +87,7 @@ fn act(mut c: blooddesk.computer.Computer, a: Args) -> (str, Option<(i64, i64)>)
             }
             let count: u64 = match a.action { "double_click" => 2, "triple_click" => 3, _ => 1 }
             c.click(here.0, here.1, button, count)?
-            blooddesk.desk.note_click(here.0, here.1)
+            if !c.real { blooddesk.desk.note_click(here.0, here.1) }
             ("${a.action} at [${here.0}, ${here.1}].", .Some(here))
         }
         "mouse_move" => {
@@ -96,7 +96,7 @@ fn act(mut c: blooddesk.computer.Computer, a: Args) -> (str, Option<(i64, i64)>)
             ("Moved to [${p.0}, ${p.1}].", .Some(p))
         }
         "left_click_drag" => {
-            let from = match a.from { .Some(p) => p, .None => blooddesk.hypr.cursor(c.instance)? }
+            let from = match a.from { .Some(p) => p, .None => c.pointer()? }
             let to = needed(a.at, "coordinate")?
             c.drag(from.0, from.1, to.0, to.1)?
             ("Dragged [${from.0}, ${from.1}] -> [${to.0}, ${to.1}].", .None)
@@ -114,7 +114,7 @@ fn act(mut c: blooddesk.computer.Computer, a: Args) -> (str, Option<(i64, i64)>)
         "fill" => {
             let p = needed(a.at, "target or coordinate")?
             c.click(p.0, p.1, blooddesk.computer.LEFT, 1)?
-            blooddesk.desk.note_click(p.0, p.1)
+            if !c.real { blooddesk.desk.note_click(p.0, p.1) }
             c.ready()?
             c.press("ctrl+a")?
             if a.text.is_empty() { c.press("Delete")? } else {
@@ -162,6 +162,10 @@ pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, show: Show) -> 
     let compare = picture && !looks(last.action)
     let stale = c.seen && c.drifted && !looks(steps[0].action)
     c.wake(true)?
+    let inputs = false
+    for a in steps { if !looks(a.action) { inputs = true } }
+    let theirs = c.real && c.hands.last > c.acted && c.acted > 0.0
+    if inputs { c.give_way(true)? }
     let sent: u64 = 0
     let spot: Option<(i64, i64)> = .None
     for i in 0..steps.len() {
@@ -177,7 +181,7 @@ pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, show: Show) -> 
         match a.action {
             "screenshot" => reply.text.push("Screen ${c.width}x${c.height}."),
             "cursor_position" => {
-                let p = blooddesk.hypr.cursor(c.instance)?
+                let p = c.pointer()?
                 reply.text.push("Cursor at [${p.0}, ${p.1}].")
             }
             "wait" => {
@@ -215,6 +219,10 @@ pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, show: Show) -> 
                     c.remember()?
                     c.s.watch()?
                 }
+                c.give_way(false) catch { e => {
+                    if i == 0 { fail e }
+                    fail blooddesk.sys.die("steps up to $i of ${steps.len()} were done, later ones were not: ${e.msg}")
+                } }
                 sent = std.sys.Clock.now()
                 let done = act(mut c, a) catch { e => {
                     if steps.len() == 1 { fail e }
@@ -236,6 +244,8 @@ pub fn run(mut c: blooddesk.computer.Computer, steps: Vec<Args>, show: Show) -> 
         reply.has_png = !reply.png.is_empty()
     }
     if steps[steps.len() - 1].at is .Some(p) { c.clicked = p }
+    if inputs { c.acted = blooddesk.desk.wall() }
+    if theirs { reply.text.push(" Note: the user used the computer since your last action.") }
     if stale { reply.text.push(" Note: the screen had changed again after your previous picture, before this action.") }
     reply
 }

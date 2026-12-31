@@ -131,7 +131,7 @@ fn Viewer.look(mut v: Viewer, s: blooddesk.desk.State) -> bool needs { blooddesk
     try {
         if v.instance != s.instance || v.link.is_empty() {
             v.drop_link()
-            v.link.push(blooddesk.session.Session.open("${blooddesk.hypr.runtime_root()}/${s.socket}")?)
+            v.link.push(blooddesk.session.Session.open("${blooddesk.hypr.runtime_root()}/${s.socket}", "")?)
             v.instance = s.instance.clone()
         }
         v.link[0].capture(.None, true, mut v.now)?

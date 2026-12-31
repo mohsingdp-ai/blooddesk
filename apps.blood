@@ -56,7 +56,7 @@ pub fn listing(windows: Vec<blooddesk.hypr.Window>, width: u64, height: u64) -> 
     for i in 0..windows.len() {
         let w = windows[i]
         out.push(if i > 0 { ",\n " } else { "\n " })
-        out.push("{\"id\": ${std.json.encode(w.id)}, \"class\": ${std.json.encode(w.class)}, \"title\": ${std.json.encode(w.title)}, \"x\": ${w.x}, \"y\": ${w.y}, \"width\": ${w.width}, \"height\": ${w.height}, \"floating\": ${w.floating}, \"fullscreen\": ${w.fullscreen}, \"focused\": ${w.recent == 0}}")
+        out.push("{\"id\": ${std.json.encode(w.id)}, \"class\": ${std.json.encode(w.class)}, \"title\": ${std.json.encode(w.title)}, \"x\": ${w.x}, \"y\": ${w.y}, \"width\": ${w.width}, \"height\": ${w.height}, \"floating\": ${w.floating}, \"fullscreen\": ${w.fullscreen}, \"focused\": ${w.recent == 0}, \"workspace\": ${std.json.encode(w.workspace)}, \"visible\": ${w.visible}}")
     }
     out.push("\n]}")
     out
@@ -78,26 +78,31 @@ pub fn pick(windows: Vec<blooddesk.hypr.Window>, query: str) -> blooddesk.hypr.W
 pub struct Place { x: Option<i64>, y: Option<i64>, width: Option<i64>, height: Option<i64> }
 
 /// Arranges one window and returns it as it was.
-pub fn arrange(instance: str, action: str, query: str, place: Place, screen: (u64, u64)) -> blooddesk.hypr.Window needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+pub fn arrange(instance: str, action: str, query: str, place: Place, screen: (u64, u64), geo: blooddesk.hypr.Geo) -> blooddesk.hypr.Window needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
     let w = pick(blooddesk.hypr.windows(instance)?, query)?
     let sel = "window = ${blooddesk.hypr.lua("address:${w.id}")}"
     let floats = action == "move" || action == "resize" || action == "maximize" || action == "center"
     if floats && !w.floating { blooddesk.hypr.dispatch(instance, "hl.dsp.window.float({ $sel, action = \"enable\" })")? }
     match action {
-        "focus" => blooddesk.hypr.dispatch(instance, "hl.dsp.focus({ $sel })")?,
+        "focus" => {
+            blooddesk.hypr.dispatch(instance, "hl.dsp.focus({ $sel })")?
+            // The focus alone leaves a floating window under others, which would get its clicks.
+            if w.floating { blooddesk.hypr.dispatch(instance, "hl.dsp.window.alter_zorder({ $sel, mode = \"top\" })")? }
+        }
         "move" => {
             let (.Some(x), .Some(y)) = (place.x, place.y) else { fail blooddesk.sys.die("move needs x and y") }
-            blooddesk.hypr.dispatch(instance, "hl.dsp.window.move({ $sel, x = $x, y = $y })")?
+            let to = geo.to_desktop(x, y)
+            blooddesk.hypr.dispatch(instance, "hl.dsp.window.move({ $sel, x = ${to.0}, y = ${to.1} })")?
         }
         // Hyprland resizes floating windows around their centre, so put the corner back.
         "resize" => {
             let (.Some(width), .Some(height)) = (place.width, place.height) else { fail blooddesk.sys.die("resize needs width and height") }
-            blooddesk.hypr.dispatch(instance, "hl.dsp.window.resize({ $sel, x = $width, y = $height })")?
+            blooddesk.hypr.dispatch(instance, "hl.dsp.window.resize({ $sel, x = ${geo.length(width)}, y = ${geo.length(height)} })")?
             blooddesk.hypr.dispatch(instance, "hl.dsp.window.move({ $sel, x = ${w.x}, y = ${w.y} })")?
         }
         "maximize" => {
-            blooddesk.hypr.dispatch(instance, "hl.dsp.window.resize({ $sel, x = ${screen.0}, y = ${screen.1} })")?
-            blooddesk.hypr.dispatch(instance, "hl.dsp.window.move({ $sel, x = 0, y = 0 })")?
+            blooddesk.hypr.dispatch(instance, "hl.dsp.window.resize({ $sel, x = ${geo.length(screen.0.to_i64())}, y = ${geo.length(screen.1.to_i64())} })")?
+            blooddesk.hypr.dispatch(instance, "hl.dsp.window.move({ $sel, x = ${geo.x}, y = ${geo.y} })")?
         }
         "center" => blooddesk.hypr.dispatch(instance, "hl.dsp.window.center({ $sel })")?,
         "fullscreen" => blooddesk.hypr.dispatch(instance, "hl.dsp.window.fullscreen({ $sel, mode = \"fullscreen\", action = \"toggle\" })")?,

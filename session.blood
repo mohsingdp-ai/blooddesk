@@ -46,6 +46,11 @@ pub struct Session {
     pending_types: Vec<str>
     selection_serial: u64
     mods: u32
+    /// The size pictures are shrunk to, or zeros. The frame as captured, and its shrunk picture.
+    target: (u64, u64)
+    raw: blooddesk.frame.Frame
+    small: blooddesk.frame.Frame
+    spare: Vec<u8>
 }
 
 @derive(Copy)
@@ -57,18 +62,21 @@ const TEXT_TYPES: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_ST
 /// A type we add to everything we put on a clipboard, to recognise our own.
 pub const OURS: str = "application/x-blooddesk"
 
-/// Connects with everything the agent needs.
-pub fn Session.open(path: str) -> Session needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
-    connect(path, true)?
+/// Marks what clipboard managers should not keep in their history.
+pub const SECRET: str = "x-kde-passwordManagerHint"
+
+/// Connects with everything the agent needs, for the screen called `screen` or the only one.
+pub fn Session.open(path: str, screen: str) -> Session needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+    connect(path, true, screen)?
 }
 
 /// Connects for the clipboard only: no pointer, keyboard or screen, so it is safe on the user's
 /// own session.
 pub fn Session.open_clipboard(path: str) -> Session needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
-    connect(path, false)?
+    connect(path, false, "")?
 }
 
-fn connect(path: str, full: bool) -> Session needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
+fn connect(path: str, full: bool, screen: str) -> Session needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
     let c = blooddesk.wire.Conn.open(path)?
     let registry = c.new_id()
     c.begin(1, 1)
@@ -80,6 +88,7 @@ fn connect(path: str, full: bool) -> Session needs { blooddesk.sys.Sys, std.Unsa
     c.end()
     c.flush()?
     let globals: Map<str, Global> = Map.new()
+    let screens: Vec<Global> = []
     let more = true
     while more {
         if !c.fill(3000)? { fail blooddesk.sys.die("the desktop does not answer") }
@@ -87,6 +96,7 @@ fn connect(path: str, full: bool) -> Session needs { blooddesk.sys.Sys, std.Unsa
             if e.obj == registry && e.op == 0 {
                 let name = c.arg_str(e, 1)
                 let version = c.arg(e, (e.len / 4) - 1)
+                if name == "wl_output" { screens.push(Global { name: c.arg(e, 0), version }) }
                 if !globals.contains(name) { globals.insert(move name, Global { name: c.arg(e, 0), version }) }
             } else if e.obj == done { more = false }
         }
@@ -100,7 +110,7 @@ fn connect(path: str, full: bool) -> Session needs { blooddesk.sys.Sys, std.Unsa
     let pointer: u32 = 0
     let keyboard: u32 = 0
     if full {
-        output = bind(mut c, registry, globals, "wl_output", 3)?
+        output = if screen.is_empty() { bind(mut c, registry, globals, "wl_output", 3)? } else { named(mut c, registry, screens, screen)? }
         shm = bind(mut c, registry, globals, "wl_shm", 1)?
         screencopy = bind(mut c, registry, globals, "zwlr_screencopy_manager_v1", 3)?
         if globals.contains("zwp_linux_dmabuf_v1") { dmabuf = bind(mut c, registry, globals, "zwp_linux_dmabuf_v1", 3)? }
@@ -130,10 +140,42 @@ fn connect(path: str, full: bool) -> Session needs { blooddesk.sys.Sys, std.Unsa
         buffer: 0, buffer_file: -1, buffer_card: -1,
         buffer_shape: 0, dmabuf, params: 0, params_done: false, card_format: 0, sync: 0, synced: true, source: 0, clip: [], clip_reads: 0,
         clip_failed: false, offer: 0, offer_types: [], pending_offer: 0, pending_types: [], selection_serial: 0, mods: 0,
+        target: (0, 0), raw: blooddesk.frame.Frame.empty(), small: blooddesk.frame.Frame.empty(), spare: [],
     }
     if full { s.send_keymap()? }
     s.round_trip()?
     s
+}
+
+/// Binds the screen with this name.
+fn named(mut c: blooddesk.wire.Conn, registry: u32, screens: Vec<Global>, want: str) -> u32 needs { blooddesk.sys.Sys, std.Unsafe } fails { blooddesk.sys.Fail } {
+    let ids: Vec<u32> = []
+    for g in screens {
+        let id = c.new_id()
+        c.begin(registry, 0)
+        c.u(g.name)
+        c.s("wl_output")
+        c.u(std.num.min(4, g.version))
+        c.u(id)
+        c.end()
+        ids.push(id)
+    }
+    let done = c.new_id()
+    c.begin(1, 0)
+    c.u(done)
+    c.end()
+    c.flush()?
+    let found: u32 = 0
+    loop {
+        if !c.fill(3000)? { fail blooddesk.sys.die("the desktop does not answer") }
+        while c.next_event() is .Some(e) {
+            if e.obj == done {
+                if found == 0 { fail blooddesk.sys.die("cannot find the screen $want") }
+                return found
+            }
+            if e.op == 4 && ids.contains(e.obj) && c.arg_str(e, 0) == want { found = e.obj }
+        }
+    }
 }
 
 fn bind(mut c: blooddesk.wire.Conn, registry: u32, globals: Map<str, Global>, name: str, version: u32) -> u32 fails { blooddesk.sys.Fail } {
@@ -182,7 +224,11 @@ fn Session.handle(mut s: Session, e: blooddesk.wire.Event) needs { blooddesk.sys
     } else if e.obj == s.source && e.op == 0 {
         // The application reads the text we offer. It has all of it once we close the pipe.
         let fd = s.c.fds.remove_copy(0) ?? -1
-        if fd >= 0 {
+        if fd >= 0 && s.c.arg_str(e, 0) == SECRET {
+            // Clipboard managers ask this to know that they should not keep the text.
+            let _ = blooddesk.sys.write_all(fd, "secret", 2000)
+            let _ = blooddesk.sys.Sys.close(fd)
+        } else if fd >= 0 {
             if blooddesk.sys.write_all(fd, s.clip, 2000) { s.clip_reads += 1 } else { s.clip_failed = true }
             let _ = blooddesk.sys.Sys.close(fd)
         }
@@ -267,14 +313,28 @@ fn Session.fetch(mut s: Session, mut into: blooddesk.frame.Frame) needs { bloodd
     // 1 is XRGB8888 and 0 ARGB8888, both B, G, R, X in memory.
     if s.format > 1 { fail blooddesk.sys.die("unexpected pixel format ${s.format}") }
     let len = s.width * s.height * 4
-    into.width = s.width
-    into.height = s.height
-    into.px.resize_u8(len, 0)
     if s.stride != s.width * 4 { fail blooddesk.sys.die("unexpected row length") }
+    if s.target.0 == 0 || s.target == (s.width, s.height) {
+        into.width = s.width
+        into.height = s.height
+        into.px.resize_u8(len, 0)
+        s.sync_card(true)
+        let got = blooddesk.sys.Sys.pread(s.buffer_file, mut into.px, 0)
+        s.sync_card(false)
+        if got != len.to_i64() { fail blooddesk.sys.die("cannot read the captured frame") }
+        return
+    }
+    s.spare.resize_u8(len, 0)
     s.sync_card(true)
-    let got = blooddesk.sys.Sys.pread(s.buffer_file, mut into.px, 0)
+    let got = blooddesk.sys.Sys.pread(s.buffer_file, mut s.spare, 0)
     s.sync_card(false)
     if got != len.to_i64() { fail blooddesk.sys.die("cannot read the captured frame") }
+    blooddesk.frame.shrink(mut s.raw, s.spare, s.width, s.height, mut s.small, s.target)
+    std.mem.swap(mut s.raw.px, mut s.spare)
+    into.width = s.small.width
+    into.height = s.small.height
+    into.px.clear()
+    into.px.push_bytes(s.small.px)
 }
 
 /// Captures the screen, or `area`, as it is now.
@@ -483,6 +543,13 @@ pub fn Session.key(mut s: Session, code: u32, down: bool) needs { std.sys.Clock 
 /// Puts `text` on the desktop's clipboard. `clip_reads` counts how often it was read since.
 pub fn Session.offer_text(mut s: Session, text: str) {
     s.offer_bytes(std.bytes.of_str(text), TEXT_TYPES)
+}
+
+/// The same on the user's own clipboard, for a moment: marked as ours, and kept out of histories.
+pub fn Session.offer_briefly(mut s: Session, text: str) {
+    let types: Vec<str> = [OURS.clone(), SECRET.clone()]
+    for t in TEXT_TYPES { types.push(t.clone()) }
+    s.offer_bytes(std.bytes.of_str(text), types)
 }
 
 pub fn Session.offer_bytes(mut s: Session, move data: Vec<u8>, types: [str]) {

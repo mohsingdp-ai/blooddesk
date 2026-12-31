@@ -27,7 +27,7 @@ fn end() needs { std.sys.Env, std.sys.Fs, blooddesk.sys.Sys } {
 pub fn stop(s: blooddesk.desk.State) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     end()
     try {
-        let d = blooddesk.session.Session.open("${blooddesk.hypr.runtime_root()}/${s.socket}")?
+        let d = blooddesk.session.Session.open("${blooddesk.hypr.runtime_root()}/${s.socket}", "")?
         d.clear_clipboard()
         d.round_trip()?
         d.close()

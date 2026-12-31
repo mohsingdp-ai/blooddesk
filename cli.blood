@@ -4,7 +4,8 @@ namespace blooddesk.cli
 const HELP: str = """
 blooddesk: a private desktop for AI agents
 
-  mcp [--role NAME]                    serve an agent over stdin and stdout
+  mcp [--real] [--role NAME]           serve an agent over stdin and stdout; --real works on your own
+                                       screen and open apps instead of a private desktop
   start [--show|--hidden]   stop   restart   status [--json]
   show   hide   toggle                 the desktop's window on your screen
   takeover   release   control         use it with your own mouse and keyboard, hand it back, or switch
@@ -93,6 +94,7 @@ pub fn run(args: Vec<str>) -> u8 needs { blooddesk.sys.Sys, std.Unsafe, std.sys.
 
 /// A connection for one command by hand.
 fn connect(cfg: blooddesk.config.Settings) -> blooddesk.computer.Computer needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    if blooddesk.real.wanted(cfg) { return blooddesk.computer.Computer.open_real(blooddesk.desk.host()?, cfg.clone(), false)? }
     let s = blooddesk.desk.require()?
     blooddesk.computer.Computer.open(s.instance, s.socket, cfg.clone())?
 }
@@ -115,8 +117,8 @@ fn command(args: Vec<str>) -> u8 needs { blooddesk.sys.Sys, std.Unsafe, std.sys.
             return 0
         }
         "mcp" => {
-            let l = parse(rest, ["--role="])?
-            blooddesk.server.serve(l.one("--role", std.sys.Env.var("BLOODDESK_ROLE") ?? ""))
+            let l = parse(rest, ["--role=", "--real"])?
+            blooddesk.server.serve(l.one("--role", std.sys.Env.var("BLOODDESK_ROLE") ?? ""), l.has("--real"))
             return 0
         }
         "clip-share" => {
@@ -157,7 +159,12 @@ fn command(args: Vec<str>) -> u8 needs { blooddesk.sys.Sys, std.Unsafe, std.sys.
             let _ = blooddesk.desk.start(cfg)?
             blooddesk.desk.give_to_user(cfg)?
         }
-        "release" => blooddesk.desk.give_to_agent(cfg)?,
+        "release" => {
+            let real = blooddesk.real.stopped()
+            blooddesk.real.resume()
+            if real { say("the agent may use your screen again") }
+            if !real || blooddesk.desk.state().is_some() { blooddesk.desk.give_to_agent(cfg)? }
+        }
         "control" => switch_control(cfg)?,
         "status" => status(parse(rest, ["--json"])?.has("--json"))?,
         "doctor" => return doctor(),
@@ -201,7 +208,7 @@ fn drive(cfg: blooddesk.config.Settings, name: str, args: Vec<str>) needs { bloo
         return
     }
     let c = connect(cfg)?
-    defer c.s.close()
+    defer c.close()
     match name {
         "screenshot" => {
             let out = parse(args, ["-o=", "--output="])?.one("-o", "blooddesk.png")
@@ -241,12 +248,12 @@ fn drive(cfg: blooddesk.config.Settings, name: str, args: Vec<str>) needs { bloo
             let l = parse(args, ["--x=", "--y=", "--width=", "--height="])?
             let action = if l.words.is_empty() { "list" } else { l.words[0].clone() }
             if action == "list" {
-                for w in move blooddesk.hypr.windows(c.instance)? {
+                for w in move c.windows()? {
                     say("${if w.recent == 0 { "*" } else { " " }} ${w.id}  ${w.x},${w.y} ${w.width}x${w.height}  ${w.class}: ${w.title}")
                 }
             } else {
                 let place = blooddesk.apps.Place { x: l.maybe("--x")?, y: l.maybe("--y")?, width: l.maybe("--width")?, height: l.maybe("--height")? }
-                let _ = blooddesk.apps.arrange(c.instance, action, if l.words.len() > 1 { l.words[1].clone() } else { "" }, place, (c.width, c.height))?
+                let _ = blooddesk.apps.arrange(c.instance, action, if l.words.len() > 1 { l.words[1].clone() } else { "" }, place, (c.width, c.height), c.geo)?
             }
         }
     }

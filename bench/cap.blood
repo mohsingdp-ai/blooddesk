@@ -2,9 +2,9 @@
 namespace blooddesk.bench.cap
 
 pub fn go() needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { blooddesk.sys.Fail } {
-    let s = blooddesk.session.Session.open(std.os.args()[1])?
+    let s = blooddesk.session.Session.open(std.os.args()[1], "")?
     let f = blooddesk.frame.Frame.empty()
-    let plain = blooddesk.session.Session.open(std.os.args()[1])?
+    let plain = blooddesk.session.Session.open(std.os.args()[1], "")?
     plain.dmabuf = 0
     let g = blooddesk.frame.Frame.empty()
     let bad: u64 = 0

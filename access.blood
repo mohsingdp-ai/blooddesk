@@ -28,6 +28,9 @@ pub struct Access {
     nodes: Vec<Node>
     /// Whether the last reading left something out.
     cut: bool
+    /// On the user's own screen, whose bus is ours.
+    real: bool
+    geo: blooddesk.hypr.Geo
 }
 
 const CHECKED: u64 = 4
@@ -44,7 +47,7 @@ const ROOT: str = "/org/a11y/atspi/accessible/root"
 const ACCESSIBLE: str = "org.a11y.atspi.Accessible"
 const MOST: u64 = 1200
 
-pub fn Access.new() -> Access { Access { link: [], ids: Map.new(), nodes: [], cut: false } }
+pub fn Access.new() -> Access { Access { link: [], ids: Map.new(), nodes: [], cut: false, real: false, geo: blooddesk.hypr.Geo {} } }
 
 pub fn Access.close(mut a: Access) needs { blooddesk.sys.Sys } {
     if !a.link.is_empty() { a.link[0].close() }
@@ -64,10 +67,14 @@ fn session_address(pid: i64) -> str needs { std.sys.Fs } {
 
 fn Access.connect(mut a: Access) needs { blooddesk.sys.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
     if !a.link.is_empty() { return }
-    let .Some(st) = blooddesk.desk.state() else { fail blooddesk.sys.die("the agent desktop is not running") }
-    let own = session_address(st.pid)
+    let users = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    let own = users.clone()
+    if !a.real {
+        let .Some(st) = blooddesk.desk.state() else { fail blooddesk.sys.die("the agent desktop is not running") }
+        own = session_address(st.pid)
+    }
     // The user's own session bus would show their windows.
-    if own.is_empty() || own == (std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "") {
+    if own.is_empty() || (!a.real && own == users) {
         fail blooddesk.sys.die("reading the screen as text needs the desktop's own D-Bus (setting isolate_dbus)")
     }
     let session = blooddesk.bus.Bus.open(own)?
@@ -216,6 +223,13 @@ fn Access.walk(mut a: Access, w: blooddesk.hypr.Window) needs { blooddesk.sys.Sy
         }
         todo = move next
         above = move next_above
+    }
+    for n in mut a.nodes {
+        let at = a.geo.to_picture(n.x, n.y)
+        n.x = at.0
+        n.y = at.1
+        n.width = a.geo.size(n.width)
+        n.height = a.geo.size(n.height)
     }
     a.fields()?
 }

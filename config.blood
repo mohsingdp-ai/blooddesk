@@ -24,6 +24,7 @@ fn ranged(move o: Option_, min: f64, max: f64) -> Option_ { Option_ { min, max, 
 
 pub fn options() -> Vec<Option_> {
     [
+        Option_ { choices: ["private", "real"], ..opt("screen", "\"private\"", "Where the agent works: a private desktop of its own, or your real screen with the apps you have open. Read when the agent starts") },
         ranged(fixed("width", "1280", "Desktop width in pixels. Screenshots map 1:1 to click coordinates"), 320.0, 7680.0),
         ranged(fixed("height", "800", "Desktop height in pixels"), 240.0, 4320.0),
         fixed("accent", "\"#ff7a1a\"", "Colour of the agent cursor and of the window frame"),

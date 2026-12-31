@@ -1,0 +1,152 @@
+/// Working on the user's own screen instead of a private desktop: which screen that is, and noticing
+/// the user's hands on the mouse and keyboard so the agent gives way.
+namespace blooddesk.real
+
+pub fn wanted(cfg: blooddesk.config.Settings) -> bool { cfg.text("screen") == "real" }
+
+/// One screen of the user's desktop, in the desktop's own units.
+@derive(Eq)
+pub struct Screen { name: str, x: i64, y: i64, width: u64, height: u64 }
+
+/// The longest side of a picture. Models shrink larger ones by themselves, and then miss.
+const LONGEST: u64 = 1568
+
+/// The size of pictures of this screen: what things measure on it, unless that is too large.
+pub fn Screen.picture(s: Screen) -> (u64, u64) {
+    let long = std.num.max(s.width, s.height)
+    if long <= LONGEST { return (s.width, s.height) }
+    (s.width * LONGEST / long, s.height * LONGEST / long)
+}
+
+/// The screen the user is on.
+pub fn screen(instance: str) -> Screen needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    let text = blooddesk.hypr.ask(instance, "j/monitors")?
+    try {
+        let list = std.json.Cursor.new(text)
+        while list.next_elem()? is .Some(m) {
+            if !m.bool_or("focused", false)? { continue }
+            if m.i64_or("transform", 0)? != 0 { fail blooddesk.sys.die("rotated screens are not supported") }
+            let scale = m.f64_or("scale", 1.0)?
+            return Screen {
+                name: m.str_or("name", "")?, x: m.i64_or("x", 0)?, y: m.i64_or("y", 0)?,
+                width: (m.u64_or("width", 0)?.to_f64() / scale + 0.5).to_u64(), height: (m.u64_or("height", 0)?.to_f64() / scale + 0.5).to_u64(),
+            }
+        }
+    } catch { std.json.Bad { .. } => fail blooddesk.sys.die("unexpected answer from Hyprland"), blooddesk.sys.Fail { msg } => fail blooddesk.sys.die(msg) }
+    fail blooddesk.sys.die("no screen has the focus")
+}
+
+pub fn locked(instance: str) -> bool needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    std.json.Cursor.new(blooddesk.hypr.ask(instance, "j/locked")?).bool_or("locked", false) catch { _ => false }
+}
+
+// --- stopping the agent ---
+
+fn stop_file() -> str needs { std.sys.Env } { "${blooddesk.config.runtime_dir()}/real-stopped" }
+
+/// Whether the user stopped the agent, or was asked to take over, and has not let it go on since.
+pub fn stopped() -> bool needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.exists(stop_file()) ?? false }
+
+pub fn stop() needs { std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    try {
+        std.sys.Fs.make_dir_all(blooddesk.config.runtime_dir())?
+        std.sys.Fs.write(stop_file(), [])?
+    } catch { _ => fail blooddesk.sys.die("cannot write ${stop_file()}") }
+}
+
+pub fn resume() needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.remove(stop_file()) catch { _ => {} } }
+
+// --- the user's hands ---
+
+/// The physical mice, touchpads and keyboards. Only that and when one was used is looked at, and
+/// whether it was Escape. The agent's own input does not pass through them.
+pub struct Hands {
+    files: Vec<i32>
+    /// When the user last touched one, in seconds since 1970.
+    last: f64
+    /// When Escape was last pressed.
+    escape: f64
+}
+
+pub fn Hands.open() -> Hands needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs } {
+    let h = Hands { files: [], last: 0.0, escape: 0.0 }
+    // Tests put pipes in a folder of their own.
+    let test_dir = std.sys.Env.var_non_empty("BLOODDESK_INPUT_DIR")
+    let dir = test_dir ?? "/dev/input"
+    let list = std.sys.Fs.list(dir) catch { _ => return h }
+    for f in list {
+        if !f.name.starts_with("event") { continue }
+        if test_dir is .None {
+            let kinds = std.sys.Fs.read_text("/sys/class/input/${f.name}/device/capabilities/ev") catch { _ => continue }
+            // Bit 1: it has keys or buttons. Lids, jacks and motion sensors do not.
+            let low = kinds.trim()
+            if low.is_empty() || !blooddesk.config.has("2367abefABEF", low.byte(low.len() - 1)) { continue }
+        }
+        let fd = blooddesk.sys.open_path("$dir/${f.name}", 0x80800)
+        if fd >= 0 { h.files.push(fd) }
+    }
+    h
+}
+
+pub fn Hands.close(mut h: Hands) needs { blooddesk.sys.Sys } {
+    for fd in h.files { let _ = blooddesk.sys.Sys.close(fd) }
+    h.files.clear()
+}
+
+fn word(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v = v | (b[at + i].to_u64() << (i * 8)) }
+    v
+}
+
+/// Takes in what the user did since the last look. Never waits.
+pub fn Hands.look(mut h: Hands) needs { blooddesk.sys.Sys } {
+    let buf: Vec<u8> = Vec.filled(24 * 64, 0)
+    for fd in h.files {
+        while true {
+            let n = blooddesk.sys.Sys.read(fd, mut buf)
+            if n < 24 { break }
+            for i in 0..n.to_u64() / 24 { h.take(buf.view_of()[i * 24..i * 24 + 24]) }
+        }
+    }
+}
+
+/// One `struct input_event`: seconds, microseconds, type, code, value.
+fn Hands.take(mut h: Hands, e: [u8]) {
+    let kind = e[16].to_u64() | (e[17].to_u64() << 8)
+    let code = e[18].to_u64() | (e[19].to_u64() << 8)
+    // Keys and buttons, mouse movement, fingers on a touchpad.
+    if kind == 0 || kind > 3 { return }
+    let at = word(e, 0).to_f64() + word(e, 8).to_f64() / 1000000.0
+    if at > h.last { h.last = at }
+    if kind == 1 && code == 1 && e[20] == 1 { h.escape = at }
+}
+
+fn event(sec: u8, kind: u8, code: u8, value: u8) -> Vec<u8> {
+    let e: Vec<u8> = Vec.filled(24, 0)
+    e[0] = sec
+    e[8] = 64
+    e[16] = kind
+    e[18] = code
+    e[20] = value
+    e
+}
+
+test "keys, movement and touches count, reports and lights do not, and Escape only when pressed" {
+    let h = Hands { files: [], last: 0.0, escape: 0.0 }
+    h.take(event(9, 0, 0, 0))
+    h.take(event(9, 17, 1, 1))
+    h.take(event(9, 4, 4, 1))
+    assert h.last == 0.0
+    h.take(event(5, 1, 1, 0))
+    assert h.last > 5.0 && h.last < 5.1 && h.escape == 0.0
+    h.take(event(7, 1, 1, 1))
+    h.take(event(8, 2, 1, 3))
+    assert h.last > 8.0 && h.escape > 7.0 && h.escape < 8.0
+}
+
+test "pictures keep the screen's shape and stay within what models read" {
+    let s = Screen { name: "a", x: 0, y: 0, width: 1536, height: 864 }
+    assert s.picture() == (1536, 864)
+    assert (Screen { width: 2560, height: 1440, ..s }).picture() == (1568, 882)
+}

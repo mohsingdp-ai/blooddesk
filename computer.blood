@@ -28,6 +28,19 @@ pub struct Computer {
     access: blooddesk.access.Access
     /// The controls the agent was told about last.
     told: Vec<str>
+    /// On the user's own screen: which one, or none on a private desktop.
+    screen: Vec<blooddesk.real.Screen>
+    real: bool
+    geo: blooddesk.hypr.Geo
+    hands: blooddesk.real.Hands
+    /// When the last call began and when the agent last did something, in seconds since 1970.
+    began: f64
+    acted: f64
+    /// Whether the agent holds the mouse button down.
+    held: bool
+    /// The type of the clipboard content put aside before pasting; "none" for an empty clipboard.
+    kept: str
+    borrowed: bool
 }
 
 /// How the screen reacted to an action.
@@ -49,17 +62,115 @@ pub fn Outcome.text(o: Outcome) -> str {
 }
 
 pub fn Computer.open(instance: str, socket: str, move cfg: blooddesk.config.Settings) -> Computer needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
-    let s = blooddesk.session.Session.open("${blooddesk.hypr.runtime_root()}/$socket")?
-    let c = Computer {
+    let s = blooddesk.session.Session.open("${blooddesk.hypr.runtime_root()}/$socket", "")?
+    let c = Computer.around(instance, move s, move cfg)
+    c.look()?
+    c
+}
+
+/// Connects to the screen the user is on. `polite` gives way to the user's own input.
+pub fn Computer.open_real(instance: str, move cfg: blooddesk.config.Settings, polite: bool) -> Computer needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let display = std.sys.Env.var_non_empty("WAYLAND_DISPLAY") ?? fail blooddesk.sys.die("blooddesk needs to run inside a Wayland session (WAYLAND_DISPLAY is unset)")
+    let screen = blooddesk.real.screen(instance)?
+    let s = blooddesk.session.Session.open(if display.starts_with("/") { display } else { "${blooddesk.hypr.runtime_root()}/$display" }, screen.name)?
+    s.target = screen.picture()
+    let k = s.target.0.to_f64() / screen.width.to_f64()
+    let c = Computer.around(instance, move s, move cfg)
+    c.real = true
+    c.access.real = true
+    c.geo = blooddesk.hypr.Geo { x: screen.x, y: screen.y, k }
+    c.access.geo = c.geo
+    if polite { c.hands = blooddesk.real.Hands.open() }
+    c.screen.push(move screen)
+    c.look()?
+    c
+}
+
+pub fn Computer.close(mut c: Computer) needs { blooddesk.sys.Sys, std.sys.Clock } {
+    c.let_go()
+    c.s.c.flush() catch { _ => {} }
+    c.hands.close()
+    c.access.close()
+    c.s.close()
+}
+
+fn Computer.around(instance: str, move s: blooddesk.session.Session, move cfg: blooddesk.config.Settings) -> Computer {
+    Computer {
         instance: instance.clone(), s: move s, width: 0, height: 0, cfg: move cfg,
         before: blooddesk.frame.Frame.empty(), now: blooddesk.frame.Frame.empty(),
         prev: blooddesk.frame.Frame.empty(), shown: blooddesk.frame.Frame.empty(), seen: false, drifted: false,
         awake: false,
         encoder: blooddesk.png.Encoder.new(), clicked: (-100, -100), tree_root: 0, tree: [], tree_at: 0, access: blooddesk.access.Access.new(), told: [],
+        screen: [], real: false, geo: blooddesk.hypr.Geo {}, hands: blooddesk.real.Hands { files: [], last: 0.0, escape: 0.0 }, began: 0.0, acted: 0.0,
+        held: false, kept: "", borrowed: false,
     }
-    c.look()?
-    c
 }
+
+/// Lets go of the mouse button, so the user is not left dragging.
+fn Computer.let_go(mut c: Computer) needs { std.sys.Clock } {
+    if c.held { c.s.button(LEFT, false) }
+    c.held = false
+}
+
+/// How long the user's hands must rest before the agent acts, and how long it waits for that.
+const REST: f64 = 0.6
+const PATIENCE: f64 = 15.0
+
+/// Gives way to the user. At the first input of a call it waits until they pause; later in the call
+/// it fails when they touched anything since, because the screen may be another one now. Escape
+/// while the agent works, or shortly after, stops it until the user lets it go on.
+pub fn Computer.give_way(mut c: Computer, first: bool) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    if !c.real { return }
+    if first && blooddesk.real.locked(c.instance)? { fail blooddesk.sys.die("the user's screen is locked") }
+    let start = blooddesk.desk.wall()
+    loop {
+        c.hands.look()
+        let t = blooddesk.desk.wall()
+        if c.hands.escape > c.began && c.began > 0.0 && (!first || c.hands.escape < c.acted + 10.0) {
+            c.hands.escape = 0.0
+            c.let_go()
+            c.s.c.flush()?
+            blooddesk.real.stop()?
+            blooddesk.apps.launch(c.instance, "notify-send -a blooddesk 'Agent stopped' 'You pressed Escape. Tell the agent when it may go on, or run: blooddesk release'") catch { _ => {} }
+            fail blooddesk.sys.die("the user pressed Escape to stop you. Do nothing more on the screen, and tell them where you stopped. Use desktop reclaim only when they say you may go on")
+        }
+        if !first {
+            if c.hands.last <= c.began { return }
+            c.let_go()
+            c.s.c.flush()?
+            fail blooddesk.sys.die("the user touched the mouse or keyboard meanwhile. Look at the screen again before going on")
+        }
+        if t - c.hands.last >= REST {
+            c.began = t
+            return
+        }
+        if t - start > PATIENCE { fail blooddesk.sys.die("the user is using the mouse or keyboard, so nothing was done. Try again later") }
+        c.s.pump(20)?
+    }
+}
+
+/// The windows with their places in the picture.
+pub fn Computer.windows(c: Computer) -> Vec<blooddesk.hypr.Window> needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    let out: Vec<blooddesk.hypr.Window> = []
+    for w in move blooddesk.hypr.windows(c.instance)? { out.push(c.geo.window(w)) }
+    out
+}
+
+fn Computer.active(c: Computer) -> Option<blooddesk.hypr.Window> needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    match blooddesk.hypr.active(c.instance)? { .Some(w) => .Some(c.geo.window(w)), .None => .None }
+}
+
+/// Where the cursor is in the picture.
+pub fn Computer.pointer(c: Computer) -> (i64, i64) needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
+    let p = blooddesk.hypr.cursor(c.instance)?
+    c.geo.to_picture(p.0, p.1)
+}
+
+/// The size of pictures, and whether the user's hands can be watched.
+pub fn Computer.view(c: Computer) -> (u64, u64, bool) { (c.width, c.height, !c.hands.files.is_empty()) }
+
+/// Whether pictures come as captured. The user's own cursor is never in them.
+fn Computer.as_is(c: Computer) -> bool { c.real || c.cfg.flag("screenshot_cursor") }
 
 /// Captures the screen into `now`.
 pub fn Computer.look(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock } fails { blooddesk.sys.Fail } {
@@ -92,7 +203,7 @@ fn Computer.beyond_feedback(c: Computer, a: blooddesk.frame.Frame, b: blooddesk.
 /// Full drawing speed while the agent acts makes captures and reactions quick; at rest, 60 Hz keeps
 /// animations inside the desktop cheap.
 pub fn Computer.wake(mut c: Computer, on: bool) needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
-    if c.awake == on { return }
+    if c.real || c.awake == on { return }
     c.awake = on
     let hz: u64 = if on { 960 } else { 60 }
     // Applications wait for the desktop's next frame before they draw again. With nothing to redraw it
@@ -148,7 +259,9 @@ fn Computer.rested(mut c: Computer, idle_ns: u64) needs { blooddesk.sys.Sys, std
     while true {
         let t = std.sys.Clock.now()
         if c.busy(pid, t - start) { idle_since = std.sys.Clock.now() }
-        else if t - idle_since >= idle_ns || t - start > blooddesk.sys.ms(5000) { return }
+        // The user's own applications may play or load something all the time.
+        else if t - idle_since >= idle_ns { return }
+        if t - start > blooddesk.sys.ms(if c.real { 150 } else { 5000 }) { return }
         if t - start > blooddesk.sys.ms(5) { c.s.pump(1)? }
     }
 }
@@ -228,11 +341,11 @@ pub fn Computer.settle(mut c: Computer, sent: u64, spot: Option<(i64, i64)>, cal
                 }
             }
         }
-        if t - sent > 600 * ms + 4 * hold && !busy && out.changed && rest < hold {
+        if t - sent > (if c.real { 150 * ms + 2 * hold } else { 600 * ms + 4 * hold }) && !busy && out.changed && rest < hold {
             out.moving = true
             return out
         }
-        if t - sent > 5000 * ms {
+        if t - sent > (if c.real { 1000 } else { 5000 }) * ms {
             // The answer needs a current picture here too.
             if !look { c.look()? }
             out.busy = busy
@@ -246,6 +359,7 @@ pub fn Computer.settle(mut c: Computer, sent: u64, spot: Option<(i64, i64)>, cal
 /// Whether the cursor was over text just before the current action. Applications then show the text
 /// cursor, which our theme draws hollow.
 pub fn Computer.over_text(c: Computer, at: (i64, i64)) -> bool {
+    if c.real { return false }
     let p = blooddesk.cursor.inside(c.cfg.int("cursor_size"))
     let x = at.0 + p.0
     let y = at.1 + p.1
@@ -257,7 +371,7 @@ pub fn Computer.over_text(c: Computer, at: (i64, i64)) -> bool {
 /// The newest capture as a PNG, which becomes the agent's current picture.
 pub fn Computer.picture(mut c: Computer, mut png: Vec<u8>) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
     c.bare()?
-    c.encoder.encode(if c.cfg.flag("screenshot_cursor") { c.now } else { c.prev }, mut png)
+    c.encoder.encode(if c.as_is() { c.now } else { c.prev }, mut png)
     std.mem.swap(mut c.shown, mut c.now)
     c.seen = true
     c.drifted = false
@@ -273,7 +387,7 @@ fn Computer.hide_cursor(mut c: Computer, on: bool) needs { blooddesk.sys.Sys, st
 
 /// Captures the screen into `prev` without the cursor when the user wants it left out of pictures.
 fn Computer.bare(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env } fails { blooddesk.sys.Fail } {
-    if c.cfg.flag("screenshot_cursor") { return }
+    if c.as_is() { return }
     c.hide_cursor(true)?
     defer { c.hide_cursor(false) catch { _ => {} } }
     c.s.capture(.None, false, mut c.prev)?
@@ -303,7 +417,7 @@ pub fn Computer.changed_part(mut c: Computer, mut png: Vec<u8>) -> str needs { b
         return ""
     }
     c.bare()?
-    c.encoder.encode(blooddesk.frame.cut(if c.cfg.flag("screenshot_cursor") { c.now } else { c.prev }, x0, y0, x1, y1), mut png)
+    c.encoder.encode(blooddesk.frame.cut(if c.as_is() { c.now } else { c.prev }, x0, y0, x1, y1), mut png)
     std.mem.swap(mut c.shown, mut c.now)
     c.seen = true
     c.drifted = false
@@ -403,7 +517,7 @@ pub fn Computer.move_to(mut c: Computer, x: i64, y: i64) needs { blooddesk.sys.S
     c.check(x, y)?
     c.seen = false
     let glide = c.cfg.int("cursor_glide_ms")
-    let from = if glide > 0 { blooddesk.hypr.cursor(c.instance)? } else { (x, y) }
+    let from = if glide > 0 { c.pointer()? } else { (x, y) }
     if from.0 != x || from.1 != y {
         let steps = std.num.max(2, glide / 10).to_i64()
         for i in 1..steps {
@@ -441,6 +555,7 @@ pub fn Computer.click(mut c: Computer, x: i64, y: i64, button: u32, count: u64) 
 
 pub fn Computer.hold_button(mut c: Computer, down: bool) needs { blooddesk.sys.Sys, std.sys.Clock } fails { blooddesk.sys.Fail } {
     c.seen = false
+    c.held = down
     c.s.button(LEFT, down)
     c.s.c.flush()?
 }
@@ -531,7 +646,55 @@ pub enum Typed { Pasted, Keyed, Ignored }
 
 /// Types by pasting, which carries any Unicode and is confirmed: the application asks us for the
 /// text. Line breaks press Return. Applications that never ask get ASCII text key by key.
+/// On the user's screen short ASCII text always goes key by key, which leaves their clipboard alone.
 pub fn Computer.type_text(mut c: Computer, text: str) -> Typed needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    let r = try c.enter(text)
+    c.give_back()
+    match r {
+        .Ok(how) => how,
+        .Err(e) => fail e,
+    }
+}
+
+/// Puts the user's clipboard content aside before the first paste.
+fn Computer.borrow_clipboard(mut c: Computer) needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
+    if c.borrowed { return }
+    c.borrowed = true
+    // The last content may not be back yet. It is still in its file then.
+    let until = std.sys.Clock.now() + blooddesk.sys.ms(300)
+    while c.s.offer_types.contains(blooddesk.session.OURS) {
+        if std.sys.Clock.now() > until { return }
+        c.s.pump(5)?
+    }
+    c.kept = "none"
+    if c.s.offer == 0 || c.s.offer_types.is_empty() { return }
+    let kind = c.s.offer_types[0].clone()
+    for t in ["TEXT", "STRING", "UTF8_STRING", "image/png", "text/plain", "text/plain;charset=utf-8"] { if c.s.offer_types.contains(t) { kind = t.clone() } }
+    let secret = c.s.offer_types.contains(blooddesk.session.SECRET)
+    let data = c.s.receive(kind)?
+    let dir = blooddesk.config.runtime_dir()
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/clipboard", data)?
+    } catch { _ => fail blooddesk.sys.die("cannot put the clipboard aside") }
+    c.kept = "${if secret { "--sensitive " } else { "" }}-t ${blooddesk.shell.quote(kind)}"
+}
+
+/// Gives the user their clipboard back. A program of its own holds it, so it outlives us.
+fn Computer.give_back(mut c: Computer) needs { blooddesk.sys.Sys, std.sys.Env } {
+    if !c.borrowed { return }
+    c.borrowed = false
+    if c.kept == "none" || c.kept.is_empty() {
+        c.s.clear_clipboard()
+        c.s.c.flush() catch { _ => {} }
+        return
+    }
+    blooddesk.apps.launch(c.instance, "wl-copy ${c.kept} < ${blooddesk.shell.quote("${blooddesk.config.runtime_dir()}/clipboard")}") catch { _ => {} }
+}
+
+const KEYED_MOST: u64 = 300
+
+fn Computer.enter(mut c: Computer, text: str) -> Typed needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
     c.seen = false
     let how: Typed = .Pasted
     let first = true
@@ -542,10 +705,12 @@ pub fn Computer.type_text(mut c: Computer, text: str) -> Typed needs { blooddesk
         }
         first = false
         if line.is_empty() { continue }
-        if how is .Keyed {
+        c.give_way(false)?
+        if how is .Keyed || (c.real && line.len() <= KEYED_MOST && ascii(line)) {
             c.type_keys(line)?
             continue
         }
+        if c.real { c.borrow_clipboard()? }
         if !c.paste(line)? {
             if !ascii(line) { return .Ignored }
             c.type_keys(line)?
@@ -564,6 +729,7 @@ fn Computer.type_keys(mut c: Computer, line: str) needs { blooddesk.sys.Sys, std
     for i in 0..line.len() {
         c.stroke([], blooddesk.keys.of_char(line.byte(i)))?
         if i % 64 == 63 { c.ready()? }
+        if i % 16 == 15 { c.give_way(false)? }
     }
     c.ready()?
 }
@@ -571,9 +737,9 @@ fn Computer.type_keys(mut c: Computer, line: str) needs { blooddesk.sys.Sys, std
 /// Offers `line` as the clipboard, presses the paste shortcut and waits until the application has
 /// read it. False when it never asked.
 fn Computer.paste(mut c: Computer, line: str) -> bool needs { blooddesk.sys.Sys, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { blooddesk.sys.Fail } {
-    c.s.offer_text(line)
+    if c.real { c.s.offer_briefly(line) } else { c.s.offer_text(line) }
     c.s.round_trip()?
-    let window = blooddesk.hypr.active(c.instance)?
+    let window = c.active()?
     let .Some(w) = window else { fail blooddesk.sys.die("no window has the keyboard focus") }
     let class = std.text.ascii_lower_str(w.class)
     let terminal = false
@@ -643,5 +809,5 @@ pub fn Computer.zoom(mut c: Computer, x1: i64, y1: i64, x2: i64, y2: i64, mut pn
     let top = std.num.clamp(std.num.min(y1, y2), 0, h - 1)
     let bottom = std.num.clamp(std.num.max(y1, y2), top + 1, h)
     c.bare()?
-    c.encoder.encode(blooddesk.frame.magnify(if c.cfg.flag("screenshot_cursor") { c.now } else { c.prev }, left.to_u64(), top.to_u64(), right.to_u64(), bottom.to_u64()), mut png)
+    c.encoder.encode(blooddesk.frame.magnify(if c.as_is() { c.now } else { c.prev }, left.to_u64(), top.to_u64(), right.to_u64(), bottom.to_u64()), mut png)
 }

@@ -206,6 +206,75 @@ test "cut keeps the pixels of the box" {
     assert c.width == 2 && c.height == 2 && c.px[1] == 250 && c.px[13] == 90
 }
 
+/// Shrinks `now`, `w` x `h` pixels, into `out` at size `to`. `last` is the frame `out` was made of
+/// before; only rows that differ from it are done again. Its pixels are not updated here.
+pub fn shrink(mut last: Frame, now: [u8], w: u64, h: u64, mut out: Frame, to: (u64, u64)) {
+    let fresh = last.width != w || last.height != h || last.px.len() != now.len() || out.width != to.0 || out.height != to.1
+    last.width = w
+    last.height = h
+    if fresh {
+        out.width = to.0
+        out.height = to.1
+        out.px.resize_u8(to.0 * to.1 * 4, 255)
+    }
+    let row = w * 4
+    let same: Vec<bool> = Vec.filled(h, false)
+    if !fresh {
+        let old: [u8] = last.px
+        for y in 0..h { same[y] = old[y * row..(y + 1) * row] == now[y * row..(y + 1) * row] }
+    }
+    let cols: Vec<(u64, u64, u32)> = []
+    for x in 0..to.0 {
+        let c = between(x, w, to.0)
+        cols.push((c.0 * 4, c.1 * 4, c.2.to_u32()))
+    }
+    for y in 0..to.1 {
+        let r = between(y, h, to.1)
+        if same[r.0] && same[r.1] { continue }
+        let a = now[r.0 * row..(r.0 + 1) * row]
+        let b = now[r.1 * row..(r.1 + 1) * row]
+        let down = r.2.to_u32()
+        let at = y * to.0 * 4
+        for c in cols {
+            for k in 0..3u64 {
+                let top = a[c.0 + k].to_u32() * (256 - c.2) + a[c.1 + k].to_u32() * c.2
+                let low = b[c.0 + k].to_u32() * (256 - c.2) + b[c.1 + k].to_u32() * c.2
+                out.px[at + k] = ((top * (256 - down) + low * down + 32768) >> 16).to_u8()
+            }
+            at += 4
+        }
+    }
+}
+
+/// The two source positions that output position `i` of `n` lies between, out of `len`, and the
+/// weight of the second in 256ths.
+fn between(i: u64, len: u64, n: u64) -> (u64, u64, u64) {
+    // Centre to centre, in 256ths of a source pixel.
+    let p = (2 * i + 1) * len * 128 / n
+    let q = if p > 128 { p - 128 } else { 0 }
+    let lo = std.num.min(q / 256, len - 1)
+    if lo + 1 >= len { (lo, lo, 0) } else { (lo, lo + 1, q % 256) }
+}
+
+test "shrink blends neighbours and does only changed rows again" {
+    let f = dotted([])
+    for y in 0..60u64 { for x in 50..100u64 { f.px[(y * 100 + x) * 4 + 1] = 210 } }
+    let last = Frame.empty()
+    let out = Frame.empty()
+    shrink(mut last, f.px, 100, 60, mut out, (80, 48))
+    assert out.width == 80 && out.height == 48 && out.px[(20 * 80 + 38) * 4 + 1] == 10 && out.px[(20 * 80 + 41) * 4 + 1] == 210
+    last.px = f.px.clone()
+    for x in 0..100u64 { f.px[(30 * 100 + x) * 4] = 250 }
+    out.px[0] = 77
+    shrink(mut last, f.px, 100, 60, mut out, (80, 48))
+    let whole = Frame.empty()
+    let none = Frame.empty()
+    shrink(mut none, f.px, 100, 60, mut whole, (80, 48))
+    assert out.px[0] == 77
+    out.px[0] = whole.px[0]
+    assert out.px == whole.px
+}
+
 /// The box [x0, x1) x [y0, y1) enlarged up to four times to fill the frame's size, interpolating
 /// between pixels.
 pub fn magnify(f: Frame, x0: u64, y0: u64, x1: u64, y1: u64) -> Frame {
