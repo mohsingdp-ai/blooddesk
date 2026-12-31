@@ -16,21 +16,31 @@ package on the [releases page](https://github.com/mohsingdp-ai/blooddesk/release
 for 64-bit Intel and AMD processors with AVX2:
 
 ```sh
-sha256sum -c blooddesk-0.0.2-linux-x86_64.tar.gz.sha256
-tar xzf blooddesk-0.0.2-linux-x86_64.tar.gz
-install -Dm755 blooddesk-0.0.2/bin/blooddesk ~/.local/bin/blooddesk
+sha256sum -c blooddesk-0.0.3-linux-x86_64.tar.gz.sha256
+tar xzf blooddesk-0.0.3-linux-x86_64.tar.gz
+install -Dm755 blooddesk-0.0.3/bin/blooddesk ~/.local/bin/blooddesk
 blooddesk doctor
 ```
 
 ### If you ran 0.0.1
 
-Version 0.0.1 changes the cursor theme and size in your GNOME settings, which GTK applications use. 0.0.2
-does not, but it cannot know what you had before. Install 0.0.2, then go back to the defaults, or set your
+Version 0.0.1 changes the cursor theme and size in your GNOME settings, which GTK applications use. Later
+versions do not, but they cannot know what you had before. Install the latest, then go back to the defaults, or set your
 own values with `gsettings set`:
 
 ```sh
 gsettings reset org.gnome.desktop.interface cursor-theme
 gsettings reset org.gnome.desktop.interface cursor-size
+```
+
+### If you ran 0.0.2
+
+Version 0.0.2 could replace the socket of your session's accessibility service while its desktop started.
+Screen readers and tools then cannot read applications you open. After installing 0.0.3, log out and in, or
+restart the service:
+
+```sh
+systemctl --user restart at-spi-dbus-bus.service
 ```
 
 ## Build
