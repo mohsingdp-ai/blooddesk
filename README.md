@@ -10,17 +10,27 @@ that took the time.
 
 ## Install
 
-Version 0.0.1 is an early release, tested on one Omarchy laptop (Hyprland 0.57.2). The package holds a
-ready program for 64-bit Intel and AMD processors with AVX2:
+This is an early release, tested on one Omarchy laptop (Hyprland 0.57.2). Blood itself is pre-alpha. The
+package on the [releases page](https://github.com/mohsingdp-ai/blooddesk/releases) holds a ready program
+for 64-bit Intel and AMD processors with AVX2:
 
 ```sh
-sha256sum -c blooddesk-0.0.1-linux-x86_64.tar.gz.sha256
-tar xzf blooddesk-0.0.1-linux-x86_64.tar.gz
-install -Dm755 blooddesk-0.0.1/bin/blooddesk ~/.local/bin/blooddesk
+sha256sum -c blooddesk-0.0.2-linux-x86_64.tar.gz.sha256
+tar xzf blooddesk-0.0.2-linux-x86_64.tar.gz
+install -Dm755 blooddesk-0.0.2/bin/blooddesk ~/.local/bin/blooddesk
 blooddesk doctor
 ```
 
-Version 0.0.2, which this document describes, has no package yet. Build it as follows.
+### If you ran 0.0.1
+
+Version 0.0.1 changes the cursor theme and size in your GNOME settings, which GTK applications use. 0.0.2
+does not, but it cannot know what you had before. Install 0.0.2, then go back to the defaults, or set your
+own values with `gsettings set`:
+
+```sh
+gsettings reset org.gnome.desktop.interface cursor-theme
+gsettings reset org.gnome.desktop.interface cursor-size
+```
 
 ## Build
 
