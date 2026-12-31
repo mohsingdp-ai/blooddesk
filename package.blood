@@ -1,6 +1,6 @@
 Package {
     name: "blooddesk"
-    version: "0.0.3"
+    version: "0.0.4"
     entry: "blooddesk.main"
     toolchain: "0.0.28"
     deps: [Dep { name: "image", source: .Blood }]

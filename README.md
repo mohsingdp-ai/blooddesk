@@ -16,9 +16,9 @@ package on the [releases page](https://github.com/mohsingdp-ai/blooddesk/release
 for 64-bit Intel and AMD processors with AVX2:
 
 ```sh
-sha256sum -c blooddesk-0.0.3-linux-x86_64.tar.gz.sha256
-tar xzf blooddesk-0.0.3-linux-x86_64.tar.gz
-install -Dm755 blooddesk-0.0.3/bin/blooddesk ~/.local/bin/blooddesk
+sha256sum -c blooddesk-0.0.4-linux-x86_64.tar.gz.sha256
+tar xzf blooddesk-0.0.4-linux-x86_64.tar.gz
+install -Dm755 blooddesk-0.0.4/bin/blooddesk ~/.local/bin/blooddesk
 blooddesk doctor
 ```
 
@@ -36,12 +36,18 @@ gsettings reset org.gnome.desktop.interface cursor-size
 ### If you ran 0.0.2
 
 Version 0.0.2 could replace the socket of your session's accessibility service while its desktop started.
-Screen readers and tools then cannot read applications you open. After installing 0.0.3, log out and in, or
-restart the service:
+Screen readers and tools then cannot read applications you open. After installing the latest,
+log out and in, or restart the service:
 
 ```sh
 systemctl --user restart at-spi-dbus-bus.service
 ```
+
+### If you ran 0.0.3 or older
+
+`blooddesk mcp` used 30 to 70% of a processor core once it had waited 30 seconds for a call.
+Every open agent session runs its own, so they add up. A session keeps the version it started with: after
+installing the latest, restart your agent sessions.
 
 ## Build
 

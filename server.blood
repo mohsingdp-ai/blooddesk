@@ -481,8 +481,13 @@ pub fn serve(role: str, real: bool) needs { blooddesk.sys.Sys, std.Unsafe, std.s
         let desk = if s.computer.is_empty() { -1 } else { s.computer[0].s.c.fd }
         let since = (std.sys.Clock.now() - answered) / 1000000
         // After a call, look now and then whether the screen moves on by itself.
-        let next = if looks < 5 && desk >= 0 { 250u64 << looks } else { 30000 }
-        let left = if next > since { next - since } else { 0 }
+        let next = 250u64 << looks
+        let look = looks < 5 && desk >= 0
+        // Without such a look, sleep until the next idle check. A time counted from the last call
+        // would be over after 30 s, and this loop would spin.
+        let wait = if look { next } else { 30001u64 }
+        let gone = if look { since } else { (std.sys.Clock.now() - checked) / 1000000 }
+        let left = if wait > gone { wait - gone } else { 0 }
         let ready = blooddesk.sys.either(0, desk, std.num.min(left, owes ?? left).to_i32())
         if ready.1 && !upkeep(mut s.computer[0], .Read) { s.forget() }
         if ready.0 {
