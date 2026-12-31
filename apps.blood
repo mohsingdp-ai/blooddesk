@@ -47,7 +47,7 @@ pub fn isolate(cfg: blooddesk.config.Settings, command: str) -> str needs { std.
 }
 
 pub fn launch(instance: str, command: str) needs { blooddesk.sys.Sys, std.sys.Env } fails { blooddesk.sys.Fail } {
-    blooddesk.hypr.dispatch(instance, "hl.dsp.exec_cmd(${blooddesk.hypr.lua(command)})")?
+    blooddesk.hypr.dispatch(instance, "hl.dsp.exec_cmd(${blooddesk.hypr.lua("${blooddesk.desk.awake()}$command")})")?
 }
 
 /// The window list as JSON for the agent.

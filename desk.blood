@@ -189,8 +189,40 @@ fn calm_gtk(dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
     out
 }
 
+/// Whether a graphics card is switched off to save power. The user's screen is not drawn by it then.
+fn card_asleep() -> bool needs { std.sys.Fs } {
+    let root = "/sys/bus/pci/devices"
+    let devices = std.sys.Fs.list(root) catch { _ => return false }
+    for d in devices {
+        let class = std.sys.Fs.read_text("$root/${d.name}/class") catch { _ => continue }
+        if !class.starts_with("0x03") { continue }
+        let status = std.sys.Fs.read_text("$root/${d.name}/power/runtime_status") catch { _ => continue }
+        if status.trim() == "suspended" { return true }
+    }
+    false
+}
+
+/// Words that start the compositor without waking a sleeping NVIDIA card, which takes 0.8 s. It
+/// would list the graphics cards for its log, and load NVIDIA's driver next to the one it uses.
+/// `awake` takes both back for what runs on the desktop.
+fn quiet(dir: str) -> str needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+    if !(std.sys.Fs.exists(mesa) ?? false) || !card_asleep() { return "" }
+    for v in ["__EGL_VENDOR_LIBRARY_FILENAMES", "__EGL_VENDOR_LIBRARY_DIRS"] { if std.sys.Env.var(v).is_some() { return "" } }
+    let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin"
+    std.sys.Fs.make_dir_all("$dir/quiet") catch { _ => return "" }
+    if !blooddesk.shell.run(["ln", "-sfn", "/usr/bin/true", "$dir/quiet/lspci"], 5).ok { return "" }
+    "env ${blooddesk.shell.quote("PATH=$dir/quiet:$path")} __EGL_VENDOR_LIBRARY_FILENAMES=$mesa "
+}
+
+/// Shell text that gives a program on the desktop the user's own environment back after `quiet`.
+pub fn awake() -> str needs { std.sys.Env } {
+    let q = blooddesk.shell.quote("${paths().dir}/quiet:")
+    "case $$PATH in $q*) PATH=$${PATH#$q}; unset __EGL_VENDOR_LIBRARY_FILENAMES;; esac; "
+}
+
 fn launch(cfg: blooddesk.config.Settings, p: Paths) -> State needs { blooddesk.sys.Sys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { blooddesk.sys.Fail } {
-    let command = "Hyprland --config ${blooddesk.shell.quote(p.config)}"
+    let command = "${quiet(p.dir)}Hyprland --config ${blooddesk.shell.quote(p.config)}"
     try {
         std.sys.Fs.remove("${p.dir}/pid") catch { _ => {} }
         // The agent starts in control; the user takes over explicitly.
